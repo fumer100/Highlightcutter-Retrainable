@@ -1,0 +1,255 @@
+# Roadmap: COOP-Multicam-Cutter (mehrere Perspektiven -> ein Schnitt)
+
+Ziel: Eine neue Cutter-Einstellung, bei der 2 bis n Videos (= Perspektiven
+desselben Coop-Matches) ausgewaehlt werden. Anhand der YOLO-Erkennungen (und
+optional Audio) soll das Match so geschnitten werden, dass die gezeigte
+Perspektive automatisch dahin wechselt, wo gerade am meisten "Action"
+passiert.
+
+Dieses Dokument ist die Entscheidungs- und Brainstorming-Grundlage, **kein**
+Implementierungsplan mit Code. Es haelt fest, was bereits entschieden ist,
+was vorgeschlagen aber noch offen ist, und wo das spaeter im Code andocken
+wuerde.
+
+**Status: Implementierung hat begonnen** (Entscheidung #20). Die
+Sync-Marker-/Death-Screen-Klassennamen pro Spiel werden spaeter nachgereicht,
+der Code arbeitet aber bereits generisch damit.
+
+---
+
+## 1. Problemzerlegung
+
+Das Gesamtproblem zerfaellt in vier Teilprobleme:
+
+1. **Synchronisation** - alle N Videos auf eine gemeinsame Zeitachse bringen
+2. **Signal-Extraktion pro Perspektive** - "wie viel Action passiert hier
+   gerade" als Signal ueber die Zeit
+3. **Director-Algorithmus** - pro Zeitpunkt entscheiden, welche Perspektive
+   gezeigt wird
+4. **Segment-Postprocessing & Export** - aus der Entscheidungsfolge eine
+   schnittbare/exportierbare Clip-Liste machen
+
+---
+
+## 2. Getroffene Entscheidungen
+
+| # | Entscheidung | Status |
+|---|---|---|
+| 1 | Synchronisation primaer ueber eine **pro Spiel fest hinterlegte YOLO-Klasse**, die als Sync-Marker dient (statt/zusaetzlich zu Audio-Cross-Correlation) | ✅ entschieden |
+| 2 | Zusaetzlich: **manuelle MM:SS-Eingabe pro Perspektive** als Sync-Punkt moeglich (Override/Fallback, falls Auto-Erkennung fehlt oder falsch liegt) | ✅ entschieden |
+| 3 | Sync-Modus ist **pro Perspektive individuell** waehlbar (nicht ein globaler Modus fuer alle - man kann z.B. 3x Auto + 1x manuell mischen) | ✅ entschieden |
+| 4 | **Erste Perspektive = Anker-Spur.** Ihre native Zeitachse ist die globale Zeitachse (Offset immer 0); alle anderen Perspektiven werden relativ zu ihr verschoben | ✅ entschieden |
+| 5 | Der Sync-Marker wird **pro Spiel-Profil persistiert** (analog zu `event_classes` in `config/games.json`/`config/games.py`), nicht jedes Mal manuell neu ausgewaehlt | ✅ entschieden |
+| 6 | Vor dem Uebernehmen der berechneten Offsets gibt es eine **visuelle Bestaetigung** (Thumbnail-Vorschau am erkannten/eingegebenen Sync-Zeitpunkt pro Perspektive), nicht blindes Vertrauen in die Automatik | ✅ entschieden |
+| 7 | Bei mehreren gefundenen Vorkommen der Sync-Klasse: Nutzer **klickt das richtige Vorkommen per Thumbnail an**, statt eine Index-Zahl zu raten/einzutippen | ✅ entschieden (Verfeinerung von #6) |
+| 8 | Umsetzung/Code wurde zunaechst zurueckgestellt - **ueberholt durch #20** (Code wird jetzt geschrieben) | ⚠️ ueberholt |
+| 9 | Director-Algorithmus: direkt **Dynamische Programmierung/Viterbi** (keine Greedy+Hysterese-Zwischenstufe als MVP) | ✅ entschieden |
+| 10 | Tie-Break-Regel "bei Gleichstand immer Anker" gilt **nur** als deterministischer Tie-Breaker bei echtem numerischem Gleichstand im DP-Backtracking. Das Idle/Flaute-Verhalten (keine Perspektive hat Action) wird **separat** ueber einen leichten Anker-Bonus/asymmetrische Switch-Penalty geloest, damit es bei jeder Flaute NICHT staendig zurueck zum Anker springt | ✅ entschieden |
+| 11 | Death-Screen-Klasse bekommt eine **weiche, sehr negative Gewichtung** (kein hartes Veto - wird nur gezeigt, wenn wirklich nichts Besseres da ist) | ✅ entschieden |
+| 12 | Unterdrueckung der Death-Screen-Perspektive ist **zustandsbasiert**: solange das Death-Screen-Event (wiederkehrend) erkannt wird, bleibt die Perspektive gesperrt; erst wenn es **3 Sekunden lang nicht mehr** erkannt wurde, gilt die Perspektive wieder als verfuegbar (keine feste Pre/Post-Puffer-Fensterlaenge, sondern eine fortlaufende Anwesenheits-Abfrage) | ✅ entschieden |
+| 13 | Event-Ranking pro Spiel als **direkte numerische Gewichte** (kein Drag-and-Drop/ordinales Ranking - zumindest vorerst) | ✅ entschieden |
+| 14 | Die Gewichte werden **pro Spiel im Spiel-Profil kalibriert und persistiert** (analog zur bestehenden `games.json`-Struktur, z.B. neben `event_classes`) | ✅ entschieden |
+| 15 | Die als Death-Screen ausgewaehlte Klasse wird **automatisch aus der normalen Ranking-Liste ausgeschlossen** (keine doppelte/widerspruechliche Konfiguration derselben Klasse) | ✅ entschieden |
+| 16 | YOLO-Konfidenz wird **vorerst nicht** in das Gewicht eingerechnet (nur das Rank-Gewicht zaehlt) - als moegliche spaetere Verfeinerung im Hinterkopf behalten | ✅ entschieden |
+| 17 | Bei mehreren gleichzeitig aktiven Klassen im selben Zeitpunkt: **Maximum** der Gewichte (nicht Summe) fuer diesen Zeitpunkt; ueber die Zeit hinweg werden die Werte **summiert/aufintegriert** | ✅ entschieden |
+
+---
+
+## 3. Director-Algorithmus: Funktionsweise im Detail
+
+Dieser Abschnitt haelt fest, WIE die Entscheidungen #9-17 oben konkret
+zusammenspielen (Begruendung/Mechanik, kein Code).
+
+### 3.1 Grundprinzip (DP/Viterbi)
+
+Globale Optimierung ueber die gesamte Matchdauer, maximiert:
+
+```
+Σ_t score[p(t)][t]  -  switch_penalty * Anzahl(p(t) != p(t-1))
+```
+
+`score[p][t]` ist das kontinuierliche, gewichtete Action-Signal der
+Perspektive `p` im Zeit-Bin `t` (siehe Abschnitt 3.3). `switch_penalty`
+ist der einzige "Regie-Stil"-Regler (ruhiger vs. schneller Schnitt).
+
+### 3.2 Zwei getrennte Mechanismen statt einem "Gleichstand"-Fall
+
+Wichtige Klarstellung aus dem Brainstorming: "Bei Gleichstand -> Anker" darf
+NICHT bedeuten, dass bei jeder Flaute (alle Scores ~0) sofort zurueck zum
+Anker gesprungen wird - das wuerde beim ruhigen Schneiden genau dagegen
+arbeiten, wofuer `switch_penalty` da ist. Deshalb zwei getrennte Mechanismen:
+
+1. **Idle/Flaute-Verhalten**: ueber einen leichten konstanten Bonus auf den
+   Anker-Score in jedem Bin bzw. eine asymmetrische Switch-Penalty
+   (Wechsel *zum* Anker guenstiger als Wechsel *weg vom* Anker). Dadurch
+   bleibt die DP waehrend einer Flaute einfach da, wo sie ist, und driftet
+   nur bei neuer Gelegenheit zurueck zum Anker - nicht bei jedem Tick.
+2. **Echter numerischer Gleichstand** (z.B. zwei Perspektiven haben exakt
+   denselben kumulierten Pfad-Wert im DP-Backtracking, reines
+   Determinismus-/Reproduzierbarkeits-Thema): hier greift die Regel "nimm
+   die Anker-Perspektive" als Tie-Breaker im `argmax`.
+
+**Bei der Implementierung bestaetigte Besonderheit (wichtig fuers Tuning):**
+Weil die DP global optimiert, kann sie waehrend einer Flaute UNMITTELBAR VOR
+einem Action-Burst auf einer anderen Perspektive rueckwirkend "bei der
+anderen Perspektive bleiben" waehlen (0 Wechsel-Kosten, kein Nachteil
+gegenueber dem Anker) statt vorher zum Anker zu wechseln. Damit
+`anchor_idle_bonus` so eine Flaute trotzdem zugunsten des Ankers entscheidet,
+muss der ueber die Flaute-Dauer aufsummierte Bonus GROESSER sein als die
+Summe der Wechsel-Kosten fuer Hin- und Zurueck-Wechsel (`2 * switch_penalty`,
+nicht nur einmal) - sonst bleibt die DP mathematisch korrekt auf der anderen
+Perspektive "haengen". Mit den Standardwerten (`coop_anchor_idle_bonus=0.01`,
+`coop_switch_penalty=5.0`) braucht es dafuer eine Flaute von > 1000 Bins
+(bei 0.25s/Bin: > 250s) - fuer kuerzere Flauten vor einem Burst bleibt die
+andere Perspektive durchgehend sichtbar. Verifiziert in
+`tests/test_coop_director.py` (`test_anchor_idle_bonus_eventually_wins_back_long_quiet_tail`)
+und `tests/test_coop_multicam.py`.
+
+Zusaetzlich weiterhin noetig (aus der Anker-Entscheidung #4):
+- **Start-Default auf Anker**, solange noch kein Action-Trigger aufgetreten
+  ist.
+- **Verfuegbarkeitsfenster pro Perspektive**: eine Perspektive darf nie fuer
+  Zeitraeume ausgewaehlt werden, in denen sie (nach Offset-Umrechnung) gar
+  keine Aufnahme hat (zu frueh geendet / zu spaet gestartet).
+
+### 3.3 Event-Ranking -> Action-Signal
+
+Pro Spiel gibt es eine Tabelle `Klasse -> numerisches Gewicht` (direkte
+Zahlen, siehe #13/#14), gepflegt im Spiel-Profil. Das kontinuierliche
+Action-Signal `score_i(t)` einer Perspektive baut sich daraus auf:
+
+- Pro Zeitpunkt: **Maximum** der Gewichte aller dort gleichzeitig aktiven
+  Klassen (ein Moment ist ein Moment, nicht doppelt wertvoll nur weil zwei
+  Klassen gleichzeitig feuern) - Entscheidung #17.
+- Ueber die Zeit: diese Werte werden **summiert/aufintegriert** (ueber ein
+  gleitendes Fenster bzw. den gesamten Cluster-Verlauf) - das ersetzt die
+  bisherige separate "Cluster-Groessen-Bonus"-Formel aus Phase C, weil
+  mehrere gewichtete Events in einem Fenster jetzt von selbst einen hoeheren
+  Score ergeben.
+- YOLO-Konfidenz fliesst **nicht** als Multiplikator ein (#16) - bewusst
+  einfach gehalten fuer die erste Version, aber als spaetere Verfeinerung
+  vorgemerkt.
+
+### 3.4 Death-Screen-Sonderbehandlung
+
+- Eine pro Spiel ausgewaehlte Klasse gilt als Death-Screen-Marker und ist
+  **nicht** Teil der normalen Ranking-Tabelle (#15).
+- Solange diese Klasse (wiederkehrend) erkannt wird, bekommt die
+  betroffene Perspektive eine sehr stark negative Gewichtung (weiche
+  Sperre, kein hartes Veto - #11) und wird nur gezeigt, wenn alle
+  Alternativen noch schlechter/inaktiv sind.
+- Die Sperre ist **zustandsbasiert**, nicht fensterbasiert: sie bleibt
+  aktiv, solange das Event wiederkehrend auftritt, und wird erst **3
+  Sekunden nach der letzten Erkennung** wieder aufgehoben (#12).
+
+---
+
+## 4. Weitere Entscheidungen (Runde 3)
+
+| # | Entscheidung | Status |
+|---|---|---|
+| 18 | Drift-Korrektur (Offset+Scale per Regression) wird **vorerst nicht umgesetzt** (reiner konstanter Offset reicht fuer jetzt) - als spaetere Erweiterung vorgemerkt, falls bei langen Matches sichtbarer Drift auftritt | ✅ entschieden (zurueckgestellt) |
+| 19 | Export-Zielformat: **FCPXML**, und zwar nach Moeglichkeit mit **einer eigenen Videospur pro Perspektive** (siehe 4.1 fuer die genaue Spur-Architektur) | ✅ entschieden |
+| 20 | Reihenfolge: **Code wird jetzt geschrieben**, obwohl noch keinem Spiel eine Sync-Marker- oder Death-Screen-Klasse hinterlegt ist - diese Klassennamen werden **spaeter nachgereicht** (die Felder/Funktionen muessen also generisch mit beliebigen Klassennamen arbeiten, ohne dass sie beim Implementieren schon bekannt sind) | ✅ entschieden |
+
+### 4.1 FCPXML-Spur-Architektur (Verfeinerung von #19)
+
+Eine echte natives FCPXML-"Multicam-Clip"-Element (`<mc-clip>`) von Hand zu
+erzeugen ist fehleranfaellig und Resolve-Versions-abhaengig. Stattdessen
+geplante, robustere Struktur mit normalen `asset-clip`-Elementen:
+
+- **N untere Videospuren** (eine pro Perspektive): jede enthaelt die
+  **komplette synchronisierte Rohaufnahme** dieser Perspektive ueber die
+  gesamte Matchdauer (mit dem berechneten Offset positioniert). So liegen
+  alle Perspektiven exakt synchron uebereinander und sind in Resolve per
+  Spur-Umschaltung frei manuell austauschbar.
+- **1 obere Videospur**: der tatsaechliche **Auto-Schnitt-Vorschlag** des
+  Director-Algorithmus - pro Segment ein `asset-clip`, der auf die jeweils
+  gewaehlte Perspektive zeigt. Das ist die Spur, die beim Rendern/Abspielen
+  sichtbar ist; will man an einer Stelle manuell umschneiden, macht man das
+  obere Segment durchsichtig/loescht es, und die passende untere Spur scheint
+  durch.
+
+Damit bleibt die Erzeugung bei den bereits vorhandenen, robusten
+`asset-clip`-Bausteinen aus `build_fcpxml()` - nur auf mehrere Spuren/Assets
+verteilt statt einer.
+
+### 4.2 Weitere Brainstorming-Ideen (nicht priorisiert)
+
+- Killer- vs. Opfer-Perspektive bevorzugen (falls beide denselben Kill
+  getrennt triggern)
+- Sprachreaktionen (Whisper-Transkript) als Tie-Breaker bei knappen Scores
+- Globales LLM-Nachscoring ueber die fertige Multicam-Timeline (nicht nur
+  pro Clip)
+- Audio-Cross-Correlation als Sanity-Check/Fallback neben dem YOLO-Sync
+
+---
+
+## 5. Wichtiger Hinweis / Voraussetzung
+
+**Keines der aktuellen Spiele in `config/games.json` (Battlefield 6,
+Wardogs, The Finals) hat aktuell eine YOLO-Klasse, die sich als reiner
+Sync-Marker oder Death-Screen-Marker eignet.** Das ist laut Entscheidung
+#20 **kein Blocker mehr fuer den Code** - die neuen Felder
+(`coop_sync_class`, `coop_death_screen_class`, `coop_event_weights`)
+funktionieren generisch mit beliebigen Klassennamen und werden erst
+spaeter von dir pro Spiel befuellt. Bevor das Feature aber **produktiv
+genutzt** werden kann, muss fuer jedes Coop-Spiel trotzdem noch eine
+dedizierte Sync-Marker-Klasse trainiert werden (z.B. "Round Start Banner"
+o.ae.). Das faellt in den bestehenden Retrain-Workflow (`ml_collect_frames`,
+Review-Queue, Auto-Train-Threshold).
+
+---
+
+## 6. Wo das im Code andockt (✅ = bereits umgesetzt)
+
+- ✅ `config/games.py` / `config/games.json` - neue optionale `Game`-Felder,
+  alle analog zu `event_classes` (inkl. Validierung in
+  `_validate_game_entry`, Pflicht: Teilmenge von `classes`):
+  - `coop_sync_class` - Sync-Marker-Klasse (#1)
+  - `coop_death_screen_class` - Death-Screen-Marker-Klasse (#11/#12/#15)
+  - `coop_event_weights` - Dict `Klasse -> numerisches Gewicht` fuers
+    Action-Signal (#13/#14), darf `coop_death_screen_class` nicht enthalten
+- ✅ `app/cutter/coop_sync.py` - `PerspectiveSyncSpec`, `resolve_sync_time`,
+  `compute_perspective_offsets`, `to_global_time`/`to_local_time`.
+- ✅ `app/cutter/coop_director.py` - kontinuierliches gewichtetes
+  Action-Signal pro Perspektive (`build_action_score`, inkl.
+  Death-Screen-Zustandsmaschine und Verfuegbarkeitsfenster),
+  DP/Viterbi-Director (`run_director`), Segment-Extraktion
+  (`extract_segments`). Reine, voll unit-getestete Algorithmus-Bausteine
+  ohne Video-/YOLO-Abhaengigkeit.
+- ✅ `app/cutter/coop_multicam.py` - `analyze_coop_match()`: verdrahtet
+  obige Bausteine mit `preload_yolo_detections`/`get_video_duration` aus
+  `highlight_cutter_pointbased.py` (inkl. `Config`-Erweiterung um
+  `coop_bin_size_sec`/`coop_smoothing_window_sec`/`coop_switch_penalty`/etc.).
+  Laedt pro Perspektive EINEN gebuendelten YOLO-Durchlauf ueber die
+  Vereinigung aus Sync-/Death-Screen-/Ranking-Klassen (`_relevant_yolo_classes`)
+  und gibt die fertige, lokal-zeit-korrigierte Clip-Liste zurueck -
+  Grundlage fuer den noch offenen FCPXML-Export.
+- ✅ `app/export/fcpxml_exporter.py` - `build_fcpxml_multicam()`: N
+  Perspektiven-Spuren (lane 1..N, komplette synchronisierte Rohaufnahme,
+  gekappt auf den global sichtbaren Bereich) + 1 Auto-Schnitt-Spur (lane
+  N+1, luecklos). Alle Spuren haengen als Lanes an einem einzigen,
+  die ganze Timeline umspannenden `<gap offset="0s" start="0s">` - damit
+  entsprechen die geschriebenen `offset`-Werte der angehaengten Clips
+  direkt der absoluten Sequenz-Position (verifiziert anhand der
+  OpenTimelineIO-FCPX-Referenzimplementierung, keine `<mc-clip>`-Nutzung
+  noetig). `app/cutter/coop_multicam.py` -
+  `export_coop_multicam_fcpxml()`: verdrahtet `analyze_coop_match()` direkt
+  mit `build_fcpxml_multicam()` und schreibt die Datei.
+- ⬜ `app/webui/server.py` - `make_video_thumbnail()`-Muster (ffmpeg `-ss` +
+  Hash-Cache) fuer die Sync-Bestaetigungs-Vorschau wiederverwenden -
+  **naechster Schritt** (GUI/WebUI-Integration).
+
+Tests: `tests/test_coop_sync.py`, `tests/test_coop_director.py`,
+`tests/test_coop_multicam.py`, `tests/test_fcpxml_multicam.py` (52 Tests,
+alle gemockt - keine echten Videos/YOLO-Modelle noetig).
+
+---
+
+## 7. Offene Fragen
+
+Keine blockierenden offenen Fragen mehr (Drift-Korrektur, Export-Format und
+Coding-Reihenfolge sind in Abschnitt 4 entschieden). Nicht priorisierte
+Erweiterungsideen stehen weiterhin in Abschnitt 4.2 und werden bei Bedarf
+spaeter aufgegriffen.

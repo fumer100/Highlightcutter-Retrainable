@@ -22,6 +22,21 @@ class Game:
     # Fehlt das Feld (bestehende Spiele), bleibt es aus und die festen Einstellungen gelten.
     adaptive_thresholds: bool = False
 
+    # --- COOP-Multicam-Cutter (mehrere Perspektiven -> ein Schnitt) ---
+    # Klasse, deren (stabiles) Erscheinen als fixer Synchronisations-Zeitpunkt
+    # zwischen den Perspektiven dient (z.B. "Round Start Banner"). None = noch
+    # nicht konfiguriert, Perspektiven muessen dann manuell per Zeitstempel
+    # synchronisiert werden.
+    coop_sync_class: str | None = None
+    # Klasse, die einen Death-/Killcam-Screen markiert. Perspektiven werden
+    # waehrend (wiederkehrender) Erkennung dieser Klasse stark abgewertet.
+    coop_death_screen_class: str | None = None
+    # Klasse -> numerisches Gewicht fuers Action-Signal des COOP-Directors
+    # (hoeher = wichtiger, sollte auf dem Bildschirm zu sehen zu sein).
+    # Darf coop_death_screen_class nicht enthalten (die hat eine eigene,
+    # gesonderte Behandlung statt eines normalen Rank-Gewichts).
+    coop_event_weights: dict = field(default_factory=dict)
+
 
 REQUIRED_FIELDS = ["model_path", "dataset_path", "review_queue_path", "classes"]
 
@@ -96,6 +111,46 @@ def _validate_game_entry(name: str, cfg: dict):
                     f"Spiel '{name}': 'llm_context.{cls_name}' muss Text sein."
                 )
 
+    coop_sync_class = cfg.get("coop_sync_class")
+    if coop_sync_class is not None:
+        if not isinstance(coop_sync_class, str) or coop_sync_class not in classes:
+            raise GamesConfigError(
+                f"Spiel '{name}': 'coop_sync_class' muss eine Klasse aus 'classes' sein, "
+                f"ist aber {coop_sync_class!r}."
+            )
+
+    coop_death_screen_class = cfg.get("coop_death_screen_class")
+    if coop_death_screen_class is not None:
+        if not isinstance(coop_death_screen_class, str) or coop_death_screen_class not in classes:
+            raise GamesConfigError(
+                f"Spiel '{name}': 'coop_death_screen_class' muss eine Klasse aus 'classes' sein, "
+                f"ist aber {coop_death_screen_class!r}."
+            )
+
+    coop_event_weights = cfg.get("coop_event_weights")
+    if coop_event_weights is not None:
+        if not isinstance(coop_event_weights, dict):
+            raise GamesConfigError(
+                f"Spiel '{name}': 'coop_event_weights' muss ein Objekt (Klasse -> Zahl) sein."
+            )
+        for cls_name, weight in coop_event_weights.items():
+            if cls_name not in classes:
+                raise GamesConfigError(
+                    f"Spiel '{name}': 'coop_event_weights' enthaelt unbekannte Klasse {cls_name!r} "
+                    f"(nicht in 'classes')."
+                )
+            if not isinstance(weight, (int, float)) or isinstance(weight, bool):
+                raise GamesConfigError(
+                    f"Spiel '{name}': 'coop_event_weights.{cls_name}' muss eine Zahl sein, "
+                    f"ist aber {weight!r}."
+                )
+            if cls_name == coop_death_screen_class:
+                raise GamesConfigError(
+                    f"Spiel '{name}': 'coop_event_weights' darf die Death-Screen-Klasse "
+                    f"({coop_death_screen_class!r}) nicht enthalten - die hat eine eigene, "
+                    f"gesonderte Behandlung statt eines normalen Rank-Gewichts."
+                )
+
 
 def _load_games() -> dict[str, Game]:
     if not GAMES_CONFIG_FILE.exists():
@@ -134,6 +189,9 @@ def _load_games() -> dict[str, Game]:
             llm_context=cfg.get("llm_context", {}),
             event_classes=cfg.get("event_classes"),
             adaptive_thresholds=cfg.get("adaptive_thresholds", False),
+            coop_sync_class=cfg.get("coop_sync_class"),
+            coop_death_screen_class=cfg.get("coop_death_screen_class"),
+            coop_event_weights=cfg.get("coop_event_weights", {}),
         )
 
     return games

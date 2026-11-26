@@ -1,0 +1,272 @@
+"""
+COOP-Multicam-Cutter - Verdrahtung (Orchestrierung)
+======================================================
+Verbindet die reinen Algorithmus-Bausteine (coop_sync.py, coop_director.py -
+beide ohne jede Video-/YOLO-Abhaengigkeit und voll unit-testbar) mit der
+bestehenden YOLO-/Video-Infrastruktur aus highlight_cutter_pointbased.py zu
+einer einzigen Einstiegsfunktion: analyze_coop_match().
+
+Ablauf:
+  1. YOLO-Erkennungen pro Perspektive laden - EIN gebuendelter Durchlauf pro
+     Video ueber die Vereinigung aus Sync-Klasse + Death-Screen-Klasse +
+     Event-Ranking-Klassen (nutzt den bestehenden Cache aus
+     preload_yolo_detections/_yolo_cache_key).
+  2. Sync-Offsets berechnen (Anker = perspectives[anchor_index], per
+     Vorgabe die erste Perspektive - siehe coop_sync.compute_perspective_offsets).
+  3. Erkennungen + Verfuegbarkeitsfenster jeder Perspektive auf die globale
+     (Anker-)Zeitachse umrechnen. Die globale Zeitachse umfasst [0, Dauer
+     der Anker-Perspektive] - der Anker "laeuft immer zuerst" (Entscheidung #4).
+  4. Gewichtetes Action-Signal pro Perspektive bauen (inkl. Death-Screen-
+     Zustandsmaschine und Verfuegbarkeitsfenster).
+  5. DP-Director laufen lassen.
+  6. Segmente extrahieren und zurueck auf die LOKALE Zeit der jeweils
+     gewaehlten Perspektive umrechnen - das Ergebnis ist die fertige
+     Clip-Liste, Grundlage fuer den (spaeteren) Multicam-Export.
+
+Zusaetzlich: export_coop_multicam_fcpxml() fuehrt analyze_coop_match() aus
+UND schreibt direkt eine FCPXML-Mehrspuren-Timeline (siehe
+app/export/fcpxml_exporter.build_fcpxml_multicam) - OHNE das Video zu
+schneiden/zu rendern, analog zu export_fcpxml_timeline() im Single-Video-Flow.
+
+Siehe docs/coop-multicam-cutter-roadmap.md fuer die Entscheidungsgrundlage.
+"""
+
+import os
+from dataclasses import replace
+from pathlib import Path
+
+from config.games import GAMES
+
+from app.cutter.coop_director import (
+    PerspectiveTimeline,
+    build_action_score,
+    extract_segments,
+    generate_bin_times,
+    run_director,
+)
+from app.cutter.coop_sync import (
+    PerspectiveSyncSpec,
+    compute_perspective_offsets,
+    to_global_time,
+    to_local_time,
+)
+from app.cutter.highlight_cutter_pointbased import (
+    Config,
+    get_video_duration,
+    get_video_fps,
+    get_video_resolution,
+    preload_yolo_detections,
+)
+from app.export.fcpxml_exporter import build_fcpxml_multicam
+
+
+def _relevant_yolo_classes(game, perspectives: list) -> list:
+    """Vereinigung aller Klassen, die fuer diesen COOP-Lauf gebraucht werden
+    (Sync-Marker + Death-Screen-Marker + Event-Ranking) - damit EIN YOLO-
+    Durchlauf pro Video alle drei Zwecke gleichzeitig abdeckt, statt
+    mehrfach ueber dasselbe Video zu laufen."""
+    classes = set(game.coop_event_weights.keys())
+    if game.coop_sync_class and any(p.sync_mode == "yolo_class" for p in perspectives):
+        classes.add(game.coop_sync_class)
+    if game.coop_death_screen_class:
+        classes.add(game.coop_death_screen_class)
+    return sorted(classes)
+
+
+def analyze_coop_match(
+    perspectives: list[PerspectiveSyncSpec],
+    cfg: Config,
+    game_name: str,
+    anchor_index: int = 0,
+    progress_callback=None,
+    cancel_event=None,
+) -> dict:
+    """Fuehrt die komplette COOP-Multicam-Analyse fuer 2..n Perspektiven durch.
+
+    perspectives: Reihenfolge entscheidet ueber die Anker-Rolle -
+                  perspectives[anchor_index] (per Vorgabe die erste) ist
+                  die Anker-Spur, deren native Zeitachse zur globalen Zeitachse wird.
+    cfg:          wiederverwendete Config aus highlight_cutter_pointbased.py
+                  (YOLO-Parameter + neue coop_*-Felder).
+    game_name:    Schluessel in config.games.GAMES - liefert
+                  coop_sync_class/coop_death_screen_class/coop_event_weights.
+
+    Gibt ein dict zurueck:
+      {
+        "offsets": {video_path: offset_sec},        # global_time = local_time - offset
+        "durations": {video_path: duration_sec},    # Videolaenge pro Perspektive
+        "bin_times": [float, ...],                  # globale Zeitachse
+        "chosen_path": [video_path, ...],            # eine Perspektive pro Bin
+        "segments": [                                # fertige Clip-Liste
+          {"perspective": video_path, "global_start": .., "global_end": ..,
+           "local_start": .., "local_end": ..},
+          ...
+        ],
+      }
+    """
+    if len(perspectives) < 2:
+        raise ValueError("Der COOP-Multicam-Cutter braucht mindestens 2 Perspektiven.")
+    if not (0 <= anchor_index < len(perspectives)):
+        raise ValueError(
+            f"anchor_index {anchor_index} liegt ausserhalb von 0..{len(perspectives) - 1}."
+        )
+    if game_name not in GAMES:
+        raise ValueError(f"Unbekanntes Spiel: {game_name}")
+
+    game = GAMES[game_name]
+    n = len(perspectives)
+
+    relevant_classes = _relevant_yolo_classes(game, perspectives)
+    detection_cfg = replace(cfg, yolo_target_classes=relevant_classes) if relevant_classes else cfg
+
+    detections_by_video = {}
+    durations_by_video = {}
+    for i, spec in enumerate(perspectives):
+        if cancel_event is not None and cancel_event.is_set():
+            return {"offsets": {}, "bin_times": [], "chosen_path": [], "segments": []}
+
+        def _video_progress(phase, percent, _i=i):
+            if progress_callback is not None:
+                overall = (_i + percent / 100.0) / n * 100.0
+                progress_callback(f"YOLO-Analyse Perspektive {_i + 1}/{n}", overall)
+
+        detections_by_video[spec.video_path] = preload_yolo_detections(
+            spec.video_path, detection_cfg, progress_callback=_video_progress, cancel_event=cancel_event,
+        )
+        durations_by_video[spec.video_path] = get_video_duration(spec.video_path)
+
+    offsets = compute_perspective_offsets(
+        perspectives, detections_by_video, sync_class=game.coop_sync_class,
+        group_gap_sec=cfg.coop_sync_group_gap_sec, anchor_index=anchor_index,
+    )
+
+    anchor_video = perspectives[anchor_index].video_path
+    # Die globale Zeitachse umfasst [0, Dauer der Anker-Perspektive] - der Anker
+    # "laeuft immer zuerst" (Entscheidung #4), er definiert Beginn UND Ende der Timeline.
+    global_end = to_global_time(durations_by_video[anchor_video], offsets[anchor_video])
+    bin_times = generate_bin_times(0.0, global_end, cfg.coop_bin_size_sec)
+
+    scores = {}
+    available = {}
+    for spec in perspectives:
+        video_path = spec.video_path
+        offset = offsets[video_path]
+        global_detections = {
+            to_global_time(t, offset): classes
+            for t, classes in detections_by_video[video_path].items()
+        }
+        timeline = PerspectiveTimeline(
+            video_path=video_path,
+            detections=global_detections,
+            availability_start=to_global_time(0.0, offset),
+            availability_end=to_global_time(durations_by_video[video_path], offset),
+        )
+        scores[video_path], available[video_path] = build_action_score(
+            timeline, game.coop_event_weights, game.coop_death_screen_class, bin_times,
+            smoothing_window_sec=cfg.coop_smoothing_window_sec,
+            death_screen_cooldown_sec=cfg.coop_death_screen_cooldown_sec,
+            death_screen_penalty=cfg.coop_death_screen_penalty,
+        )
+
+    perspective_ids = [p.video_path for p in perspectives]
+    chosen_path = run_director(
+        perspective_ids, scores, available,
+        switch_penalty=cfg.coop_switch_penalty, anchor_id=anchor_video,
+        anchor_idle_bonus=cfg.coop_anchor_idle_bonus,
+    )
+
+    global_segments = extract_segments(bin_times, chosen_path)
+    segments = []
+    for seg in global_segments:
+        offset = offsets[seg["perspective"]]
+        video_duration = durations_by_video[seg["perspective"]]
+        # Der letzte Bin reicht per Definition (siehe extract_segments) um
+        # eine Bin-Breite ueber seinen Zeitstempel hinaus - auf die reale
+        # Videolaenge kappen, damit lokale Zeiten nie ausserhalb der
+        # eigentlichen Aufnahme liegen (analog zum frame_clips-Clamping in
+        # fcpxml_exporter.build_fcpxml).
+        local_start = max(0.0, to_local_time(seg["start"], offset))
+        local_end = min(video_duration, to_local_time(seg["end"], offset))
+        segments.append({
+            "perspective": seg["perspective"],
+            "global_start": seg["start"],
+            "global_end": seg["end"],
+            "local_start": local_start,
+            "local_end": local_end,
+        })
+
+    if progress_callback is not None:
+        progress_callback("Director", 100.0)
+
+    return {
+        "offsets": offsets,
+        "durations": durations_by_video,
+        "bin_times": bin_times,
+        "chosen_path": chosen_path,
+        "segments": segments,
+    }
+
+
+def export_coop_multicam_fcpxml(
+    perspectives: list[PerspectiveSyncSpec],
+    cfg: Config,
+    game_name: str,
+    output_path: str,
+    anchor_index: int = 0,
+    labels: dict | None = None,
+    project_name: str | None = None,
+    progress_callback=None,
+    cancel_event=None,
+) -> dict:
+    """Fuehrt analyze_coop_match() aus und schreibt direkt eine
+    FCPXML-Mehrspuren-Timeline (siehe fcpxml_exporter.build_fcpxml_multicam)
+    - OHNE das Video zu schneiden/zu rendern (analog zu
+    highlight_cutter_pointbased.export_fcpxml_timeline() im Single-Video-Flow).
+
+    labels: optional {video_path: Anzeigename} fuer die Spurbeschriftung in
+            Resolve (z.B. Spielername) - Default ist der Dateiname.
+    """
+    analysis = analyze_coop_match(
+        perspectives, cfg, game_name, anchor_index=anchor_index,
+        progress_callback=progress_callback, cancel_event=cancel_event,
+    )
+
+    anchor_video = perspectives[anchor_index].video_path
+    fps_num, fps_den = get_video_fps(anchor_video)
+    width, height = get_video_resolution(anchor_video)
+    global_duration = analysis["durations"][anchor_video]
+
+    labels = labels or {}
+    perspective_payload = [
+        {
+            "video_path": spec.video_path,
+            "label": labels.get(spec.video_path),
+            "offset": analysis["offsets"][spec.video_path],
+            "duration": analysis["durations"][spec.video_path],
+        }
+        for spec in perspectives
+    ]
+
+    xml_text = build_fcpxml_multicam(
+        perspectives=perspective_payload,
+        segments=analysis["segments"],
+        global_duration_sec=global_duration,
+        fps_num=fps_num, fps_den=fps_den, width=width, height=height,
+        project_name=project_name or Path(output_path).stem,
+    )
+
+    os.makedirs(os.path.dirname(output_path) or ".", exist_ok=True)
+    with open(output_path, "w", encoding="utf-8") as f:
+        f.write(xml_text)
+
+    print(f"[COOP-FCPXML] Multicam-Timeline gespeichert: {output_path} "
+          f"({len(perspectives)} Perspektiven-Spuren + 1 Auto-Schnitt-Spur, "
+          f"{len(analysis['segments'])} Director-Segmente).")
+
+    return {
+        "output_path": output_path,
+        "offsets": analysis["offsets"],
+        "durations": analysis["durations"],
+        "segments": analysis["segments"],
+        "segment_count": len(analysis["segments"]),
+    }

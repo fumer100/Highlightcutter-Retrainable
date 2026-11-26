@@ -183,6 +183,15 @@ class Config:
     ml_fast_scan: bool = True  # "Daten sammeln": Schnell-Scan (Keyframes + dichte Pruefung nur um Treffer) statt ganzes Video
     ml_decode_mode: str = "cpu"  # "Daten sammeln": Video-Dekodierung "cpu" (exakt) | "hybrid" (GPU + CPU) | "gpu" (nur GPU)
 
+    # --- COOP-Multicam-Cutter (mehrere Perspektiven -> ein Schnitt, siehe app/cutter/coop_*.py) ---
+    coop_bin_size_sec: float = 0.25  # Diskretisierung der globalen Zeitachse fuer das Action-Signal/den Director
+    coop_smoothing_window_sec: float = 2.0  # Breite des gleitenden Summen-Fensters pro Bin
+    coop_sync_group_gap_sec: float = 1.0  # Clustering-Gap, um Einzelframe-Fehltrigger der Sync-Klasse zu ignorieren
+    coop_death_screen_cooldown_sec: float = 3.0  # Perspektive bleibt gesperrt bis X Sek. nach letzter Death-Screen-Erkennung
+    coop_death_screen_penalty: float = 1000.0  # weiche, sehr negative Gewichtung waehrend Death-Screen (kein hartes Veto)
+    coop_anchor_idle_bonus: float = 0.01  # kleiner Bonus auf den Anker-Score pro Bin (Flaute-Verhalten statt Gleichstand-Sprung)
+    coop_switch_penalty: float = 5.0  # "Regie-Stil"-Regler der DP: hoeher = ruhigerer Schnitt, weniger Perspektivwechsel
+
 
 def fmt_time(sec: float) -> str:
     """Formatiert Sekunden als MM:SS.ss (Sek)."""

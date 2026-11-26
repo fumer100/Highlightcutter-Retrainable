@@ -1,0 +1,206 @@
+import tempfile
+import unittest
+import xml.etree.ElementTree as ET
+from pathlib import Path
+from unittest.mock import patch
+
+from config.games import GAMES, Game
+
+from app.cutter import coop_multicam as cm
+from app.cutter.coop_sync import PerspectiveSyncSpec
+from app.cutter.highlight_cutter_pointbased import Config
+
+
+def _register_game(name: str, **overrides) -> None:
+    defaults = dict(
+        name=name, model_path="m", dataset_path="d", review_queue_path="r",
+        classes=["Kill", "Hitmarker", "Round Start", "Death Screen"],
+        coop_sync_class="Round Start", coop_death_screen_class="Death Screen",
+        coop_event_weights={"Kill": 100.0, "Hitmarker": 20.0},
+    )
+    defaults.update(overrides)
+    GAMES[name] = Game(**defaults)
+
+
+class RelevantYoloClassesTest(unittest.TestCase):
+
+    def test_union_of_sync_death_screen_and_ranking_classes(self):
+        _register_game("CoopRelevantClasses")
+        game = GAMES["CoopRelevantClasses"]
+        perspectives = [PerspectiveSyncSpec(video_path="a.mp4")]
+        classes = cm._relevant_yolo_classes(game, perspectives)
+        self.assertEqual(classes, sorted(["Kill", "Hitmarker", "Round Start", "Death Screen"]))
+
+    def test_sync_class_excluded_if_no_perspective_uses_yolo_mode(self):
+        _register_game("CoopRelevantClasses2")
+        game = GAMES["CoopRelevantClasses2"]
+        perspectives = [PerspectiveSyncSpec(video_path="a.mp4", sync_mode="manual_timecode",
+                                             manual_timecode_sec=0.0)]
+        classes = cm._relevant_yolo_classes(game, perspectives)
+        self.assertNotIn("Round Start", classes)
+        self.assertIn("Death Screen", classes)
+
+
+class AnalyzeCoopMatchValidationTest(unittest.TestCase):
+
+    def setUp(self):
+        _register_game("CoopValidation")
+
+    def test_rejects_single_perspective(self):
+        with self.assertRaises(ValueError):
+            cm.analyze_coop_match(
+                [PerspectiveSyncSpec(video_path="a.mp4")], Config(), "CoopValidation"
+            )
+
+    def test_rejects_unknown_game(self):
+        perspectives = [PerspectiveSyncSpec(video_path="a.mp4"), PerspectiveSyncSpec(video_path="b.mp4")]
+        with self.assertRaises(ValueError):
+            cm.analyze_coop_match(perspectives, Config(), "NoSuchGame")
+
+    def test_rejects_invalid_anchor_index(self):
+        perspectives = [PerspectiveSyncSpec(video_path="a.mp4"), PerspectiveSyncSpec(video_path="b.mp4")]
+        with self.assertRaises(ValueError):
+            cm.analyze_coop_match(perspectives, Config(), "CoopValidation", anchor_index=5)
+
+
+class AnalyzeCoopMatchEndToEndTest(unittest.TestCase):
+    """End-to-End-Verdrahtung mit gemockten preload_yolo_detections/get_video_duration -
+    keine echten Videos/YOLO-Modelle noetig, aber reale Sync-/Director-/Export-Logik."""
+
+    def setUp(self):
+        _register_game("CoopEndToEnd", coop_death_screen_class=None,
+                        coop_event_weights={"Kill": 100.0})
+
+        # p2 ist (lokal) 2s "spaeter dran" als der Anker (Sync-Zeitpunkt bei
+        # lokal 2.0s statt 0.0s) -> offset = +2.0.
+        self.fake_detections = {
+            "anchor.mp4": {0.0: {"Round Start"}},
+            "p2.mp4": {2.0: {"Round Start"}, 7.0: {"Kill"}},
+        }
+        self.fake_durations = {"anchor.mp4": 10.0, "p2.mp4": 8.0}
+
+        def fake_preload(video_path, cfg, progress_callback=None, cancel_event=None):
+            if progress_callback is not None:
+                progress_callback("x", 100.0)
+            return self.fake_detections[video_path]
+
+        def fake_duration(video_path):
+            return self.fake_durations[video_path]
+
+        self._patches = [
+            patch.object(cm, "preload_yolo_detections", fake_preload),
+            patch.object(cm, "get_video_duration", fake_duration),
+        ]
+        for p in self._patches:
+            p.start()
+            self.addCleanup(p.stop)
+
+    def _run(self, **cfg_overrides):
+        perspectives = [PerspectiveSyncSpec(video_path="anchor.mp4"), PerspectiveSyncSpec(video_path="p2.mp4")]
+        cfg = Config(coop_bin_size_sec=1.0, coop_switch_penalty=1.0, coop_anchor_idle_bonus=0.0, **cfg_overrides)
+        return cm.analyze_coop_match(perspectives, cfg, "CoopEndToEnd")
+
+    def test_offset_computed_from_sync_class_detections(self):
+        result = self._run()
+        self.assertEqual(result["offsets"]["anchor.mp4"], 0.0)
+        self.assertAlmostEqual(result["offsets"]["p2.mp4"], 2.0)
+
+    def test_global_timeline_spans_anchor_duration(self):
+        result = self._run()
+        self.assertEqual(result["bin_times"][0], 0.0)
+        self.assertEqual(result["bin_times"][-1], 10.0)
+
+    def test_action_burst_on_p2_produces_segment_with_correct_local_time(self):
+        result = self._run()
+        p2_segments = [s for s in result["segments"] if s["perspective"] == "p2.mp4"]
+        self.assertEqual(len(p2_segments), 1)
+        seg = p2_segments[0]
+        # global [0, 7) -> lokale Zeit von p2 ist global + offset(2.0)
+        self.assertAlmostEqual(seg["global_start"], 0.0)
+        self.assertAlmostEqual(seg["global_end"], 7.0)
+        self.assertAlmostEqual(seg["local_start"], 2.0)
+        self.assertAlmostEqual(seg["local_end"], 8.0)
+
+    def test_segments_are_clamped_to_each_perspectives_own_video_duration(self):
+        result = self._run()
+        for seg in result["segments"]:
+            duration = self.fake_durations[seg["perspective"]]
+            self.assertLessEqual(seg["local_end"], duration)
+            self.assertGreaterEqual(seg["local_start"], 0.0)
+        # p2 (Dauer 8.0s) wuerde ohne Kappung bis lokal 9.0s reichen (letzter
+        # Bin + Bin-Breite) - muss auf die tatsaechliche Videolaenge gekappt sein.
+        p2_seg = next(s for s in result["segments"] if s["perspective"] == "p2.mp4")
+        self.assertEqual(p2_seg["local_end"], 8.0)
+
+    def test_p2_becomes_unavailable_after_its_recording_ends(self):
+        result = self._run()
+        anchor_segments = [s for s in result["segments"] if s["perspective"] == "anchor.mp4"]
+        self.assertTrue(anchor_segments)
+        # Nach Ende von p2's Aufnahme (global 6.0, siehe availability) muss
+        # wieder auf den Anker geschnitten werden.
+        self.assertTrue(all(s["global_start"] >= 6.0 for s in anchor_segments))
+
+
+class ExportCoopMulticamFcpxmlTest(unittest.TestCase):
+    """Verdrahtung analyze_coop_match() -> build_fcpxml_multicam() ->
+    Datei schreiben, komplett gemockt (preload_yolo_detections,
+    get_video_duration, get_video_fps, get_video_resolution)."""
+
+    def setUp(self):
+        _register_game("CoopFcpxmlExport", coop_death_screen_class=None,
+                        coop_event_weights={"Kill": 100.0})
+
+        fake_detections = {
+            "anchor.mp4": {0.0: {"Round Start"}},
+            "p2.mp4": {2.0: {"Round Start"}, 7.0: {"Kill"}},
+        }
+        fake_durations = {"anchor.mp4": 10.0, "p2.mp4": 9.0}
+
+        def fake_preload(video_path, cfg, progress_callback=None, cancel_event=None):
+            return fake_detections[video_path]
+
+        def fake_duration(video_path):
+            return fake_durations[video_path]
+
+        def fake_fps(video_path):
+            return (30, 1)
+
+        def fake_resolution(video_path):
+            return (1920, 1080)
+
+        for target, fake in [
+            ("preload_yolo_detections", fake_preload),
+            ("get_video_duration", fake_duration),
+            ("get_video_fps", fake_fps),
+            ("get_video_resolution", fake_resolution),
+        ]:
+            p = patch.object(cm, target, fake)
+            p.start()
+            self.addCleanup(p.stop)
+
+        self._tmpdir = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmpdir.cleanup)
+
+    def test_writes_valid_multicam_fcpxml_with_three_lanes(self):
+        perspectives = [PerspectiveSyncSpec(video_path="anchor.mp4"), PerspectiveSyncSpec(video_path="p2.mp4")]
+        cfg = Config(coop_bin_size_sec=1.0, coop_switch_penalty=1.0, coop_anchor_idle_bonus=0.0)
+        output_path = str(Path(self._tmpdir.name) / "match.fcpxml")
+
+        result = cm.export_coop_multicam_fcpxml(
+            perspectives, cfg, "CoopFcpxmlExport", output_path,
+            labels={"anchor.mp4": "Spieler 1", "p2.mp4": "Spieler 2"},
+        )
+
+        self.assertTrue(Path(output_path).is_file())
+        self.assertEqual(result["output_path"], output_path)
+        self.assertGreater(result["segment_count"], 0)
+
+        root = ET.fromstring(Path(output_path).read_text(encoding="utf-8"))
+        lanes = {clip.get("lane") for clip in root.iter("asset-clip")}
+        self.assertEqual(lanes, {"1", "2", "3"})  # 2 Perspektiven-Spuren + 1 Auto-Schnitt-Spur
+        clip_names = {clip.get("name") for clip in root.iter("asset-clip") if clip.get("lane") in ("1", "2")}
+        self.assertEqual(clip_names, {"Spieler 1", "Spieler 2"})
+
+
+if __name__ == "__main__":
+    unittest.main()

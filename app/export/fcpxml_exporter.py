@@ -124,3 +124,144 @@ def build_fcpxml(
     ]
 
     return "\n".join(lines)
+
+
+def build_fcpxml_multicam(
+    perspectives: list[dict],
+    segments: list[dict],
+    global_duration_sec: float,
+    fps_num: int,
+    fps_den: int,
+    width: int,
+    height: int,
+    project_name: str,
+) -> str:
+    """
+    Baut eine FCPXML-Timeline mit MEHREREN Videospuren fuer den
+    COOP-Multicam-Cutter (siehe docs/coop-multicam-cutter-roadmap.md
+    Abschnitt 4.1):
+
+      - je eine UNTERE Spur (lane 1..N) pro Perspektive mit der KOMPLETTEN
+        synchronisierten Rohaufnahme ueber die gesamte Matchdauer - in
+        Resolve frei manuell gegen die Auto-Schnitt-Spur austauschbar.
+      - eine OBERSTE Spur (lane N+1) mit dem Auto-Schnitt-Vorschlag des
+        COOP-Directors (luecklos aneinandergereihte Segmente, je eins pro
+        gewaehlter Perspektive) - das ist die Spur, die beim Rendern
+        sichtbar ist.
+
+    Technisch werden alle Spuren als an einen einzigen, die gesamte
+    Timeline umspannenden <gap> angehaengte (per "lane") <asset-clip>s
+    umgesetzt - das vermeidet das fehleranfaellige, Resolve-Versions-
+    abhaengige native FCPXML-"Multicam-Clip"-Element (<mc-clip>).
+
+    perspectives: [{"video_path": str, "label": str | None, "offset": float,
+                    "duration": float}, ...] - offset/duration wie von
+                   coop_sync/coop_multicam geliefert (global_time =
+                   local_time - offset).
+    segments: [{"perspective": video_path, "global_start": float,
+                "global_end": float, "local_start": float}, ...], sortiert
+              nach global_start (direkt aus analyze_coop_match()["segments"]).
+    global_duration_sec: Gesamtlaenge der Timeline (i.d.R. die Dauer der
+                          Anker-Perspektive).
+    """
+    fps = Fraction(fps_num, fps_den)
+    frame_duration_frac = Fraction(1, 1) / fps
+    frame_duration = f"{frame_duration_frac.numerator}/{frame_duration_frac.denominator}s"
+
+    asset_ids = {}
+    resource_lines = [
+        f'    <format id="r1" name="CoopMulticamFormat" frameDuration="{frame_duration}" '
+        f'width="{width}" height="{height}"/>',
+    ]
+    for idx, persp in enumerate(perspectives):
+        asset_id = f"r{idx + 2}"
+        asset_ids[persp["video_path"]] = asset_id
+        asset_uri = Path(persp["video_path"]).resolve().as_uri()
+        asset_duration = _rational_time(persp["duration"], fps)
+        resource_lines.append(
+            f'    <asset id="{asset_id}" name="{escape(Path(persp["video_path"]).name)}" '
+            f'src="{escape(asset_uri)}" start="0s" duration="{asset_duration}" '
+            f'hasVideo="1" hasAudio="1" format="r1" audioSources="1" audioChannels="2"/>'
+        )
+
+    global_duration_frames = round(global_duration_sec * fps)
+    seq_duration = _frames_time(global_duration_frames, fps)
+
+    lines = [
+        '<?xml version="1.0" encoding="UTF-8"?>',
+        "<!DOCTYPE fcpxml>",
+        '<fcpxml version="1.9">',
+        "  <resources>",
+        *resource_lines,
+        "  </resources>",
+        "  <library>",
+        '    <event name="Highlight Cutter COOP Export">',
+        f'      <project name="{escape(project_name)}">',
+        f'        <sequence format="r1" duration="{seq_duration}">',
+        "          <spine>",
+        # Alle Spuren haengen als Lanes an diesem einen, die ganze Timeline
+        # umspannenden Gap - offset="0s"/start="0s" sorgt dafuer, dass die
+        # "offset"-Werte der angehaengten Lane-Clips direkt der ABSOLUTEN
+        # Sequenz-Position entsprechen (keine Koordinaten-Umrechnung noetig).
+        f'            <gap name="Timeline" offset="0s" start="0s" duration="{seq_duration}">',
+    ]
+
+    # --- Untere Spuren: je 1 Clip pro Perspektive (komplette Rohaufnahme,
+    # gekappt auf den global sichtbaren Bereich [0, global_duration_sec]) ---
+    for idx, persp in enumerate(perspectives):
+        lane = idx + 1
+        offset = persp["offset"]
+        duration = persp["duration"]
+
+        avail_start = -offset  # == coop_sync.to_global_time(0.0, offset)
+        avail_end = duration - offset  # == coop_sync.to_global_time(duration, offset)
+        clipped_start = max(0.0, avail_start)
+        clipped_end = min(global_duration_sec, avail_end)
+
+        if clipped_end <= clipped_start:
+            # Perspektive ueberlappt zeitlich gar nicht mit der sichtbaren Timeline.
+            continue
+
+        offset_frames = round(clipped_start * fps)
+        start_frames = round((clipped_start + offset) * fps)  # to_local_time(clipped_start, offset)
+        dur_frames = max(1, round((clipped_end - clipped_start) * fps))
+
+        name = escape(persp.get("label") or Path(persp["video_path"]).stem)
+        lines.append(
+            f'              <asset-clip ref="{asset_ids[persp["video_path"]]}" name="{name}" '
+            f'lane="{lane}" offset="{_frames_time(offset_frames, fps)}" '
+            f'start="{_frames_time(start_frames, fps)}" duration="{_frames_time(dur_frames, fps)}"/>'
+        )
+
+    # --- Oberste Spur: Auto-Schnitt-Vorschlag des Directors (luecklos) ---
+    top_lane = len(perspectives) + 1
+    offset_frames = 0
+    for seg in segments:
+        asset_id = asset_ids.get(seg["perspective"])
+        if asset_id is None:
+            continue
+
+        start_frames = round(seg["local_start"] * fps)
+        dur_frames = max(1, round((seg["global_end"] - seg["global_start"]) * fps))
+        if offset_frames + dur_frames > global_duration_frames:
+            dur_frames = max(1, global_duration_frames - offset_frames)
+
+        name = escape(f"Director: {Path(seg['perspective']).stem}")
+        lines.append(
+            f'              <asset-clip ref="{asset_id}" name="{name}" lane="{top_lane}" '
+            f'offset="{_frames_time(offset_frames, fps)}" start="{_frames_time(start_frames, fps)}" '
+            f'duration="{_frames_time(dur_frames, fps)}"/>'
+        )
+        offset_frames += dur_frames
+
+    lines += [
+        "            </gap>",
+        "          </spine>",
+        "        </sequence>",
+        "      </project>",
+        "    </event>",
+        "  </library>",
+        "</fcpxml>",
+    ]
+
+    return "\n".join(lines)
