@@ -1,0 +1,15 @@
+{
+    "sample_id": "BATTLEFIELD_6_00000002",
+    "game": "Battlefield 6",
+    "image_path": "D:\\TurkishCowboy Video Editor\\HighlichtCutter - Retrainable\\review_queue\\BF6\\images\\BATTLEFIELD_6_00000002.jpg",
+    "label_path": "D:\\TurkishCowboy Video Editor\\HighlichtCutter - Retrainable\\review_queue\\BF6\\labels\\BATTLEFIELD_6_00000002.txt",
+    "video_name": "Battlefield-6-Added-SnapYT.App.mp4",
+    "frame_number": 553,
+    "confidence": 0.5569643974304199,
+    "model_version": "collect",
+    "reviewed": true,
+    "accepted": true,
+    "source_clip": "",
+    "timestamp_sec": 9.217125000000001,
+    "max_confidence": 0.6076076626777649
+}

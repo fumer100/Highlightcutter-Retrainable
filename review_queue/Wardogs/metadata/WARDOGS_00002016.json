@@ -1,0 +1,16 @@
+{
+    "sample_id": "WARDOGS_00002016",
+    "game": "Wardogs",
+    "image_path": "D:\\TurkishCowboy Video Editor\\HighlichtCutter - Retrainable\\datasets\\Wardogs\\images\\train\\WARDOGS_00002016.jpg",
+    "label_path": "D:\\TurkishCowboy Video Editor\\HighlichtCutter - Retrainable\\datasets\\Wardogs\\labels\\train\\WARDOGS_00002016.txt",
+    "video_name": "Mert Part 4.mkv",
+    "frame_number": 257810,
+    "confidence": 0.9554981589317322,
+    "model_version": "v1",
+    "reviewed": true,
+    "accepted": true,
+    "source_clip": "",
+    "timestamp_sec": 4296.83,
+    "max_confidence": 0.9554981589317322,
+    "label_source": "auto"
+}

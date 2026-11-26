@@ -237,13 +237,29 @@ Review-Queue, Auto-Train-Threshold).
   noetig). `app/cutter/coop_multicam.py` -
   `export_coop_multicam_fcpxml()`: verdrahtet `analyze_coop_match()` direkt
   mit `build_fcpxml_multicam()` und schreibt die Datei.
-- ⬜ `app/webui/server.py` - `make_video_thumbnail()`-Muster (ffmpeg `-ss` +
-  Hash-Cache) fuer die Sync-Bestaetigungs-Vorschau wiederverwenden -
-  **naechster Schritt** (GUI/WebUI-Integration).
+- ✅ `app/webui/` - eigene, **klar vom klassischen Single-Video-Workflow
+  getrennte** COOP-Ansicht (Button "🎥 COOP Multicam Cutter" oben rechts
+  oeffnet eine komplett separate `<main id="coopView">`, analog zu
+  Review-/Dataset-Ansicht):
+  - Perspektiven-Liste (hinzufuegen/entfernen/umsortieren per
+    Pfeil-Buttons - erste Zeile = Anker), pro Zeile Umschalter
+    Auto-Sync-Klasse ↔ manueller MM:SS-Zeitstempel (Entscheidung #2/#3).
+  - COOP-Einstellungen pro Spiel: Sync-Klasse-Dropdown,
+    Death-Screen-Klasse-Dropdown, Event-Gewichte-Tabelle (direkte
+    Zahlen-Gewichte, Entscheidung #13) - speichert ueber
+    `Core.save_coop_settings()` nach `config/games.json`
+    (`/api/coop/save_settings`).
+  - Export-Panel startet `Core.start_coop_export()`
+    (`/api/coop/export`) als Hintergrund-Thread (exakt dasselbe
+    Busy/Progress/Log/Cancel-Muster wie beim bestehenden FCPXML-Export,
+    ueber dieselbe SSE-Verbindung `/api/events`).
 
 Tests: `tests/test_coop_sync.py`, `tests/test_coop_director.py`,
 `tests/test_coop_multicam.py`, `tests/test_fcpxml_multicam.py` (52 Tests,
-alle gemockt - keine echten Videos/YOLO-Modelle noetig).
+alle gemockt - keine echten Videos/YOLO-Modelle noetig). Die neuen
+WebUI-Routen (`/api/coop/save_settings`, `/api/coop/export`) wurden
+zusaetzlich live gegen den echten Flask-Server getestet (inkl. Schreiben/
+Zuruecksetzen von `config/games.json`).
 
 ---
 
@@ -253,3 +269,11 @@ Keine blockierenden offenen Fragen mehr (Drift-Korrektur, Export-Format und
 Coding-Reihenfolge sind in Abschnitt 4 entschieden). Nicht priorisierte
 Erweiterungsideen stehen weiterhin in Abschnitt 4.2 und werden bei Bedarf
 spaeter aufgegriffen.
+
+**Bekannte Luecke in der UI (noch nicht umgesetzt):** Die in Entscheidung
+#6/#7 beschlossene **visuelle Thumbnail-Bestaetigung** der Sync-Zeitpunkte
+(Frame-Vorschau anklicken statt Klassen-Vorkommen blind zu vertrauen) ist
+in der aktuellen COOP-Ansicht noch nicht gebaut - die manuelle MM:SS-Eingabe
+und die automatische Sync-Klasse funktionieren bereits, aber ohne
+Vorschaubild. Sollte ergaenzt werden, sobald eine Sync-Klasse tatsaechlich
+im Einsatz ist und sich Fehltrigger als Problem zeigen.

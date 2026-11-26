@@ -1,0 +1,15 @@
+{
+    "sample_id": "WARDOGS_00001025",
+    "game": "Wardogs",
+    "image_path": "D:\\TurkishCowboy Video Editor\\HighlichtCutter - Retrainable\\review_queue\\Wardogs\\images\\WARDOGS_00001025.jpg",
+    "label_path": "D:\\TurkishCowboy Video Editor\\HighlichtCutter - Retrainable\\review_queue\\Wardogs\\labels\\WARDOGS_00001025.txt",
+    "video_name": "WARDOGS-IS-THE-SnapYT.App.mp4",
+    "frame_number": 85399,
+    "confidence": 0.2582491636276245,
+    "model_version": "collect",
+    "reviewed": true,
+    "accepted": false,
+    "source_clip": "",
+    "timestamp_sec": 1423.3169027777776,
+    "max_confidence": 0.2582491636276245
+}

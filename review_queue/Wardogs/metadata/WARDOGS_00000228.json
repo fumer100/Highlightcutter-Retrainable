@@ -1,0 +1,15 @@
+{
+    "sample_id": "WARDOGS_00000228",
+    "game": "Wardogs",
+    "image_path": "D:\\TurkishCowboy Video Editor\\HighlichtCutter - Retrainable\\datasets\\Wardogs\\images\\train\\WARDOGS_00000228.jpg",
+    "label_path": "D:\\TurkishCowboy Video Editor\\HighlichtCutter - Retrainable\\datasets\\Wardogs\\labels\\train\\WARDOGS_00000228.txt",
+    "video_name": "Schon wieder ein 40€ Game....mp4",
+    "frame_number": 10110,
+    "confidence": 0.943571925163269,
+    "model_version": "v1",
+    "reviewed": true,
+    "accepted": true,
+    "source_clip": "",
+    "timestamp_sec": 337.0,
+    "max_confidence": 0.943571925163269
+}

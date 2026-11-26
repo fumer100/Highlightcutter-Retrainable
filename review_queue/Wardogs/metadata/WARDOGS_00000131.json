@@ -1,0 +1,15 @@
+{
+    "sample_id": "WARDOGS_00000131",
+    "game": "Wardogs",
+    "image_path": "D:\\TurkishCowboy Video Editor\\HighlichtCutter - Retrainable\\review_queue\\Wardogs\\images\\WARDOGS_00000131.jpg",
+    "label_path": "D:\\TurkishCowboy Video Editor\\HighlichtCutter - Retrainable\\review_queue\\Wardogs\\labels\\WARDOGS_00000131.txt",
+    "video_name": "The-Sniping-is-SnapYT.App.mp4",
+    "frame_number": 405,
+    "confidence": 0.11000233143568039,
+    "model_version": "v1",
+    "reviewed": true,
+    "accepted": true,
+    "source_clip": "",
+    "timestamp_sec": 6.75,
+    "max_confidence": 0.11000233143568039
+}

@@ -1,0 +1,15 @@
+{
+    "sample_id": "THE_FINALS_00002619",
+    "game": "The Finals",
+    "image_path": "D:\\TurkishCowboy Video Editor\\HighlichtCutter - Retrainable\\review_queue\\The Finals\\images\\THE_FINALS_00002619.jpg",
+    "label_path": "D:\\TurkishCowboy Video Editor\\HighlichtCutter - Retrainable\\review_queue\\The Finals\\labels\\THE_FINALS_00002619.txt",
+    "video_name": "2026-10-21 19-50-19.mkv",
+    "frame_number": 55665,
+    "confidence": 0.5609889030456543,
+    "model_version": "v1",
+    "reviewed": true,
+    "accepted": false,
+    "source_clip": "",
+    "timestamp_sec": 927.75,
+    "max_confidence": 0.7888466715812683
+}

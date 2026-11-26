@@ -40,6 +40,8 @@
     <button id="addGameBtn" class="btn btn-outline">➕ Spiel hinzufügen</button>
     <button id="editGameBtn" class="btn btn-outline">✏️ Spiel bearbeiten</button>
     <button id="deleteGameBtn" class="btn btn-outline btn-danger-outline">🗑 Spiel löschen</button>
+    <span class="topbar-spacer"></span>
+    <button id="openCoopBtn" class="btn btn-coop">🎥 COOP Multicam Cutter</button>
   </div>
 </header>
 
@@ -130,6 +132,79 @@
   <section class="panel log-panel">
     <div class="panel-header"><h2>Live-Log</h2></div>
     <pre id="logConsole" class="log-console"></pre>
+  </section>
+</main>
+
+<main id="coopView" class="view hidden coop-view">
+  <div class="review-toolbar">
+    <button id="coopBackBtn" class="btn btn-outline">← Zurück</button>
+    <div class="dataset-title">🎥 COOP Multicam Cutter <span id="coopGameLabel"></span></div>
+  </div>
+
+  <div class="coop-intro">
+    Mehrere Perspektiven desselben Coop-Matches ausschneiden - die erste Perspektive ist
+    immer die <strong>Anker-Spur</strong> (ihre Aufnahme definiert die gemeinsame Zeitachse).
+    Getrennt vom klassischen Single-Video-Cutter oben.
+  </div>
+
+  <section class="panel coop-panel">
+    <div class="panel-header">
+      <h2>Perspektiven</h2>
+      <div class="panel-actions">
+        <button id="coopAddPerspectivesBtn" class="btn">➕ Videos hinzufügen</button>
+      </div>
+    </div>
+    <ul id="coopPerspectiveList" class="coop-perspective-list"></ul>
+    <div id="coopPerspectiveEmpty" class="video-empty">Noch keine Perspektiven ausgewählt (mindestens 2 nötig).</div>
+  </section>
+
+  <section class="panel coop-panel">
+    <div class="panel-header collapsible" id="coopSettingsToggle">
+      <h2>COOP-Einstellungen<span id="coopSettingsGameLabel"></span></h2>
+      <span class="chevron">▾</span>
+    </div>
+    <div id="coopSettingsBody" class="coop-settings-body">
+      <div class="form-row">
+        <label>Sync-Klasse (YOLO)</label>
+        <select id="coopSyncClassSelect"></select>
+        <small>Diese Klasse dient als fester Synchronisations-Zeitpunkt zwischen den Perspektiven. Ohne Auswahl muss jede Perspektive manuell per Zeitstempel synchronisiert werden.</small>
+      </div>
+      <div class="form-row">
+        <label>Death-Screen-Klasse (optional)</label>
+        <select id="coopDeathScreenClassSelect"></select>
+        <small>Solange diese Klasse erkannt wird (+ 3s danach), wird die betroffene Perspektive stark abgewertet.</small>
+      </div>
+      <div class="form-row">
+        <label>Event-Gewichte (wie wichtig ist es, diese Klasse gerade zu zeigen?)</label>
+        <div id="coopWeightsTable" class="coop-weights-table"></div>
+        <small>Höher = wichtiger auf dem Bildschirm zu sein. 0 bzw. leer = zählt nicht fürs Umschalten.</small>
+      </div>
+    </div>
+    <div class="panel-actions">
+      <button id="coopSaveSettingsBtn" class="btn">💾 COOP-Einstellungen speichern</button>
+    </div>
+  </section>
+
+  <section class="panel coop-panel">
+    <div class="panel-header"><h2>Export</h2></div>
+    <div class="form-row">
+      <label>Dateiname (ohne Endung, leer = automatisch)</label>
+      <input type="text" id="coopOutputName" placeholder="z.B. Match gegen Team X">
+    </div>
+    <div class="panel-actions">
+      <button id="coopExportBtn" class="btn btn-primary">🎬 FCPXML-Multicam-Timeline exportieren</button>
+      <button id="coopCancelBtn" class="btn btn-danger" disabled>■ Abbrechen</button>
+    </div>
+    <div class="progress-block">
+      <div class="progress-label" id="coopPhaseLabel">Phase: -</div>
+      <div class="progress-bar"><div id="coopSubProgress" class="progress-fill"></div></div>
+    </div>
+    <div class="status-line" id="coopStatusLine">Bereit</div>
+  </section>
+
+  <section class="panel log-panel">
+    <div class="panel-header"><h2>Live-Log</h2></div>
+    <pre id="coopLogConsole" class="log-console"></pre>
   </section>
 </main>
 

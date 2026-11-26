@@ -1,0 +1,15 @@
+{
+    "sample_id": "BATTLEFIELD_6_00000278",
+    "game": "Battlefield 6",
+    "image_path": "D:\\TurkishCowboy Video Editor\\HighlichtCutter - Retrainable\\review_queue\\BF6\\images\\BATTLEFIELD_6_00000278.jpg",
+    "label_path": "D:\\TurkishCowboy Video Editor\\HighlichtCutter - Retrainable\\review_queue\\BF6\\labels\\BATTLEFIELD_6_00000278.txt",
+    "video_name": "2026-11-09 22-50-59.mkv",
+    "frame_number": 72639,
+    "confidence": 0.25109171867370605,
+    "model_version": "collect",
+    "reviewed": true,
+    "accepted": false,
+    "source_clip": "",
+    "timestamp_sec": 1210.6489361702127,
+    "max_confidence": 0.60757976770401
+}

@@ -14,6 +14,7 @@ const state = {
   reviewBoxes: [],
   selectedBox: null,
   selectedClass: 0,
+  coop: { perspectives: [], syncClass: "", deathScreenClass: "", weights: {} },
 };
 
 const PALETTE = ["#e74c3c", "#3498db", "#2ecc71", "#f39c12", "#9b59b6", "#1abc9c", "#e67e22", "#34495e"];
@@ -131,6 +132,11 @@ function updateActionButtons() {
   document.getElementById("mlCollectFrames").disabled = !!state.busy || !!needsModel;
   document.getElementById("trainBtn").disabled = !!state.busy;
   document.getElementById("cancelBtn").disabled = !state.busy;
+
+  ["coopAddPerspectivesBtn", "coopSaveSettingsBtn", "coopExportBtn"].forEach((id) => {
+    document.getElementById(id).disabled = state.busy || needsModel;
+  });
+  document.getElementById("coopCancelBtn").disabled = !state.busy;
 }
 
 // ------------------------------------------------------------
@@ -172,6 +178,7 @@ function bindEvents() {
     if (res.ok) {
       applyState(res.state);
       if (datasetViewVisible()) openDataset(); // Dataset-Ansicht zeigt sonst noch das vorherige Spiel
+      if (coopViewVisible()) loadCoopSettings(); // COOP-Einstellungen gehoeren zum Spiel, nicht global
     } else { showToast(res.error, "error"); renderGameDropdown(); }
   });
 
@@ -409,6 +416,7 @@ function bindEvents() {
 
   document.addEventListener("keydown", onKeyDown);
   bindCanvasEvents();
+  bindCoopEvents();
 }
 
 function onKeyDown(e) {
@@ -989,11 +997,16 @@ function onLog(msg) {
   const el = document.getElementById("logConsole");
   el.textContent += msg;
   el.scrollTop = el.scrollHeight;
+  const coopEl = document.getElementById("coopLogConsole");
+  coopEl.textContent += msg;
+  coopEl.scrollTop = coopEl.scrollHeight;
 }
 
 function onProgress(phase, pct) {
   document.getElementById("phaseLabel").textContent = `Phase: ${phase} (${pct.toFixed(0)}%)`;
   document.getElementById("subProgress").style.width = `${pct}%`;
+  document.getElementById("coopPhaseLabel").textContent = `Phase: ${phase} (${pct.toFixed(0)}%)`;
+  document.getElementById("coopSubProgress").style.width = `${pct}%`;
 }
 
 function onOverallProgress(idx, total) {
@@ -1003,6 +1016,7 @@ function onOverallProgress(idx, total) {
 
 function onStatus(text) {
   document.getElementById("statusLine").textContent = text;
+  document.getElementById("coopStatusLine").textContent = text;
 }
 
 function onBusy(busy) {
@@ -1074,6 +1088,7 @@ function showReviewView() {
 function showMainView() {
   document.getElementById("reviewView").classList.add("hidden");
   document.getElementById("datasetView").classList.add("hidden");
+  document.getElementById("coopView").classList.add("hidden");
   document.getElementById("mainView").classList.remove("hidden");
   refreshState();
 }
@@ -1705,3 +1720,200 @@ function prevImage() {
     loadReviewImage();
   }
 }
+
+// ------------------------------------------------------------
+// COOP-Multicam-Cutter (eigene, klar vom klassischen Workflow getrennte
+// Ansicht - siehe docs/coop-multicam-cutter-roadmap.md)
+// ------------------------------------------------------------
+
+function coopEsc(s) {
+  return String(s).replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+}
+
+function coopViewVisible() {
+  return !document.getElementById("coopView").classList.contains("hidden");
+}
+
+async function showCoopView() {
+  document.getElementById("mainView").classList.add("hidden");
+  document.getElementById("reviewView").classList.add("hidden");
+  document.getElementById("datasetView").classList.add("hidden");
+  document.getElementById("coopView").classList.remove("hidden");
+  renderCoopPerspectives();
+  await loadCoopSettings();
+}
+
+async function loadCoopSettings() {
+  if (!state.currentGame) return;
+  document.getElementById("coopGameLabel").textContent = `(${state.currentGame})`;
+  document.getElementById("coopSettingsGameLabel").textContent = ` – ${state.currentGame}`;
+  const info = await apiGet(`/api/game_info?name=${encodeURIComponent(state.currentGame)}`);
+  if (!info.ok) { showToast(info.error, "error"); return; }
+  state.coop.syncClass = info.coopSyncClass || "";
+  state.coop.deathScreenClass = info.coopDeathScreenClass || "";
+  state.coop.weights = info.coopEventWeights || {};
+  renderCoopSettings();
+}
+
+function renderCoopSettings() {
+  const classes = state.classes || [];
+  const noneOption = '<option value="">— keine —</option>';
+
+  const syncSelect = document.getElementById("coopSyncClassSelect");
+  syncSelect.innerHTML = noneOption + classes.map((c) =>
+    `<option value="${coopEsc(c)}" ${c === state.coop.syncClass ? "selected" : ""}>${coopEsc(c)}</option>`).join("");
+
+  const deathSelect = document.getElementById("coopDeathScreenClassSelect");
+  deathSelect.innerHTML = noneOption + classes.map((c) =>
+    `<option value="${coopEsc(c)}" ${c === state.coop.deathScreenClass ? "selected" : ""}>${coopEsc(c)}</option>`).join("");
+
+  renderCoopWeightsTable();
+}
+
+function renderCoopWeightsTable() {
+  const deathClass = document.getElementById("coopDeathScreenClassSelect").value;
+  const classes = (state.classes || []).filter((c) => c !== deathClass);
+  const table = document.getElementById("coopWeightsTable");
+  table.innerHTML = classes.map((c) => {
+    const value = state.coop.weights[c] ?? 0;
+    return `<div class="coop-weight-label">${coopEsc(c)}</div>` +
+      `<input type="number" step="any" data-coop-class="${coopEsc(c)}" value="${value}">`;
+  }).join("");
+}
+
+// Werte, die der Nutzer schon eingetippt hat, nicht verwerfen, nur weil die Tabelle
+// (z.B. nach Wechsel der Death-Screen-Klasse) neu aufgebaut werden muss.
+function collectCoopWeightsFromDom() {
+  const weights = {};
+  document.querySelectorAll("#coopWeightsTable input[data-coop-class]").forEach((input) => {
+    const value = parseFloat(input.value);
+    if (!Number.isNaN(value) && value !== 0) weights[input.dataset.coopClass] = value;
+  });
+  return weights;
+}
+
+function renderCoopPerspectives() {
+  const list = document.getElementById("coopPerspectiveList");
+  const empty = document.getElementById("coopPerspectiveEmpty");
+  const perspectives = state.coop.perspectives;
+  empty.style.display = perspectives.length ? "none" : "flex";
+
+  list.innerHTML = perspectives.map((p, idx) => {
+    const fileName = p.path.split(/[\\/]/).pop();
+    const manualVisible = p.syncMode === "manual_timecode";
+    return `
+      <li class="coop-perspective-item ${idx === 0 ? "is-anchor" : ""}" data-idx="${idx}">
+        ${idx === 0 ? '<span class="coop-anchor-badge">⚓ ANKER</span>' : `<span>#${idx + 1}</span>`}
+        <span class="coop-perspective-name" title="${coopEsc(p.path)}">${coopEsc(fileName)}</span>
+        <div class="coop-perspective-controls">
+          <select class="coop-sync-mode-select">
+            <option value="yolo_class" ${!manualVisible ? "selected" : ""}>Auto (Sync-Klasse)</option>
+            <option value="manual_timecode" ${manualVisible ? "selected" : ""}>Manuell (MM:SS)</option>
+          </select>
+          <input type="text" class="coop-manual-value" placeholder="MM:SS" value="${coopEsc(p.manualValue || "")}"
+                 style="${manualVisible ? "" : "display:none"}">
+          <button class="coop-order-btn" data-action="up" ${idx === 0 ? "disabled" : ""} title="Nach oben (Anker = erste Zeile)">▲</button>
+          <button class="coop-order-btn" data-action="down" ${idx === perspectives.length - 1 ? "disabled" : ""} title="Nach unten">▼</button>
+          <button class="coop-remove-btn" data-action="remove" title="Entfernen">✕</button>
+        </div>
+      </li>`;
+  }).join("");
+
+  list.querySelectorAll(".coop-perspective-item").forEach((li) => {
+    const idx = parseInt(li.dataset.idx, 10);
+
+    li.querySelector(".coop-sync-mode-select").addEventListener("change", (e) => {
+      state.coop.perspectives[idx].syncMode = e.target.value;
+      renderCoopPerspectives();
+    });
+    li.querySelector(".coop-manual-value").addEventListener("input", (e) => {
+      state.coop.perspectives[idx].manualValue = e.target.value;
+    });
+    li.querySelectorAll("button[data-action]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const action = btn.dataset.action;
+        if (action === "remove") {
+          state.coop.perspectives.splice(idx, 1);
+        } else if (action === "up" && idx > 0) {
+          [state.coop.perspectives[idx - 1], state.coop.perspectives[idx]] =
+            [state.coop.perspectives[idx], state.coop.perspectives[idx - 1]];
+        } else if (action === "down" && idx < state.coop.perspectives.length - 1) {
+          [state.coop.perspectives[idx + 1], state.coop.perspectives[idx]] =
+            [state.coop.perspectives[idx], state.coop.perspectives[idx + 1]];
+        }
+        renderCoopPerspectives();
+      });
+    });
+  });
+}
+
+function bindCoopEvents() {
+  document.getElementById("openCoopBtn").addEventListener("click", showCoopView);
+  document.getElementById("coopBackBtn").addEventListener("click", showMainView);
+
+  document.getElementById("coopSettingsToggle").addEventListener("click", () => {
+    document.getElementById("coopSettingsBody").classList.toggle("collapsed");
+    document.querySelector("#coopSettingsToggle .chevron").classList.toggle("collapsed");
+  });
+
+  document.getElementById("coopDeathScreenClassSelect").addEventListener("change", () => {
+    state.coop.weights = { ...state.coop.weights, ...collectCoopWeightsFromDom() };
+    renderCoopWeightsTable();
+  });
+
+  document.getElementById("coopAddPerspectivesBtn").addEventListener("click", async () => {
+    const res = await apiPost("/api/pick_files", { kind: "video" });
+    if (!res.ok) return;
+    const existing = new Set(state.coop.perspectives.map((p) => p.path));
+    res.paths.filter((p) => !existing.has(p)).forEach((path) => {
+      state.coop.perspectives.push({ path, syncMode: "yolo_class", manualValue: "" });
+    });
+    renderCoopPerspectives();
+  });
+
+  document.getElementById("coopSaveSettingsBtn").addEventListener("click", async () => {
+    const res = await apiPost("/api/coop/save_settings", {
+      name: state.currentGame,
+      syncClass: document.getElementById("coopSyncClassSelect").value,
+      deathScreenClass: document.getElementById("coopDeathScreenClassSelect").value,
+      eventWeights: collectCoopWeightsFromDom(),
+    });
+    if (res.ok) {
+      state.coop.syncClass = res.gameInfo.coopSyncClass || "";
+      state.coop.deathScreenClass = res.gameInfo.coopDeathScreenClass || "";
+      state.coop.weights = res.gameInfo.coopEventWeights || {};
+      renderCoopSettings();
+      showToast("COOP-Einstellungen gespeichert.", "success");
+    } else {
+      showToast(res.error, "error");
+    }
+  });
+
+  document.getElementById("coopExportBtn").addEventListener("click", async () => {
+    const perspectives = state.coop.perspectives;
+    if (perspectives.length < 2) {
+      showToast("Bitte mindestens 2 Perspektiven auswählen.", "warn");
+      return;
+    }
+    for (const p of perspectives) {
+      if (p.syncMode === "manual_timecode" && !p.manualValue.trim()) {
+        showToast(`Bitte eine Zeitangabe für '${p.path.split(/[\\/]/).pop()}' eingeben.`, "warn");
+        return;
+      }
+    }
+    setBusy(true);
+    const res = await apiPost("/api/coop/export", {
+      perspectives: perspectives.map((p) => ({ path: p.path, syncMode: p.syncMode, manualValue: p.manualValue })),
+      outputName: document.getElementById("coopOutputName").value.trim(),
+    });
+    if (!res.ok) { setBusy(false); showToast(res.error, "error"); }
+    else showToast("COOP-Export gestartet.", "success");
+  });
+
+  document.getElementById("coopCancelBtn").addEventListener("click", async () => {
+    const res = await apiPost("/api/cancel");
+    if (res.ok) { onStatus("Abbruch wird ausgeführt..."); showToast("Abbruch angefordert.", "warn"); }
+    else showToast(res.error, "warn");
+  });
+}
+

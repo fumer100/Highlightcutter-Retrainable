@@ -1,10 +1,22 @@
 {
   "games": {
+    "Battlefield 6": {
+      "ignore_audio": true,
+      "yolo_pre_buffer_sec": 5.0,
+      "base_post_buffer_sec": 3.0,
+      "ml_collect_frames": 200
+    },
     "Wardogs": {
-      "ml_collect_frames": 600
+      "ignore_audio": true,
+      "yolo_pre_buffer_sec": 3.0,
+      "base_post_buffer_sec": 5.0,
+      "yolo_confidence": 0.75,
+      "yolo_batch_size": 32,
+      "ml_review_min_confidence": 0.7
     },
     "The Finals": {
-      "ml_collect_frames": 500
+      "audio_pre_buffer_sec": 0.75,
+      "yolo_batch_size": 32
     }
   }
 }

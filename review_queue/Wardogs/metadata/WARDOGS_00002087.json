@@ -1,0 +1,16 @@
+{
+    "sample_id": "WARDOGS_00002087",
+    "game": "Wardogs",
+    "image_path": "D:\\TurkishCowboy Video Editor\\HighlichtCutter - Retrainable\\datasets\\Wardogs\\images\\train\\WARDOGS_00002087.jpg",
+    "label_path": "D:\\TurkishCowboy Video Editor\\HighlichtCutter - Retrainable\\datasets\\Wardogs\\labels\\train\\WARDOGS_00002087.txt",
+    "video_name": "2026-11-13 22-24-19.mkv",
+    "frame_number": 138945,
+    "confidence": 0.9306232333183289,
+    "model_version": "v1",
+    "reviewed": true,
+    "accepted": true,
+    "source_clip": "",
+    "timestamp_sec": 2315.75,
+    "max_confidence": 0.9306232333183289,
+    "label_source": "auto"
+}

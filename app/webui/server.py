@@ -37,6 +37,8 @@ if root_path not in sys.path:
 from app.cutter.highlight_cutter_pointbased import (
     Config, export_fcpxml_timeline, preload_yolo_events, process_video,
 )
+from app.cutter.coop_sync import PerspectiveSyncSpec
+from app.cutter.coop_multicam import export_coop_multicam_fcpxml
 from app.core.pipeline_controller import (
     COLLECT_EVENT_SHARE, COLLECT_MIN_CONFIDENCE, PipelineController, split_quota, video_duration,
 )
@@ -60,6 +62,9 @@ from config.games import (
 
 FRONTEND_DIR = Path(__file__).resolve().parent / "frontend"
 OUTPUT_DIR = r"D:\EDITED CLIPS\Skript Cutted\Fertig zur Finalisierung"
+# COOP-Multicam-Cutter (mehrere Perspektiven -> ein Schnitt) - bewusst in einem eigenen
+# Unterordner, klar getrennt vom klassischen Single-Video-Workflow.
+COOP_OUTPUT_DIR = os.path.join(OUTPUT_DIR, "COOP")
 
 SETTINGS_SCHEMA = [
     ("export_name_prefix", "Export: Namenspraefix (FCPXML + Logs)", "text", "Praefix vor dem Dateinamen der FCPXML-Timeline und ihrer Log-Dateien, z.B. 'timeline - ' ergibt 'timeline - <Name>.fcpxml' und 'timeline - <Name>_log.txt'. Der Name ist auch der Timeline-Name in DaVinci Resolve. Leer = kein Praefix. Den Namen selbst gibst du im Popup nach dem Klick auf einen FCPXML-Button ein (Standard = Praefix + Videoname)"),
@@ -170,6 +175,18 @@ def _written_files_note(stems: list) -> str:
     shown = ", ".join(f"{s}.fcpxml" for s in stems[:3])
     more = f" (+{len(stems) - 3} weitere)" if len(stems) > 3 else ""
     return f"\nDatei: {shown}{more} (+ Log-Dateien) in {OUTPUT_DIR}"
+
+
+def _parse_coop_timecode(raw) -> float:
+    """Erlaubt sowohl 'MM:SS(.ms)' als auch reine Sekundenangaben fuer die manuelle
+    Sync-Zeitpunkt-Eingabe pro Perspektive. Wirft ValueError bei ungueltiger Eingabe."""
+    raw = str(raw).strip()
+    if not raw:
+        raise ValueError("Zeitangabe fehlt.")
+    if ":" in raw:
+        minutes_str, seconds_str = raw.rsplit(":", 1)
+        return abs(int(minutes_str)) * 60 + float(seconds_str)
+    return float(raw)
 
 
 MAX_COLLECT_FRAMES = 5000  # Obergrenze fuer 'Daten sammeln' (Schutz vor Tippfehlern)
@@ -655,6 +672,10 @@ class Core:
             "classesLocked": game.model_path.is_file() or stats["with_boxes"] > 0,
             "adaptiveThresholds": game.adaptive_thresholds,
             "stage": resolve_ml_params(self.cfg, True, stats["with_boxes"]),
+            # COOP-Multicam-Cutter (siehe docs/coop-multicam-cutter-roadmap.md)
+            "coopSyncClass": game.coop_sync_class,
+            "coopDeathScreenClass": game.coop_death_screen_class,
+            "coopEventWeights": game.coop_event_weights,
         }
 
     def delete_game(self, name: str, confirm_name: str):
@@ -765,6 +786,127 @@ class Core:
         self._dataset_managers.pop(name, None)
         self._pipeline_controllers.pop(name, None)
         return {"ok": True, "state": self.get_state()}
+
+    # ------------------------------------------------------------
+    # COOP-Multicam-Cutter (siehe docs/coop-multicam-cutter-roadmap.md) -
+    # bewusst eigene Methoden, getrennt vom klassischen Single-Video-Workflow.
+    # ------------------------------------------------------------
+
+    def save_coop_settings(self, name: str, sync_class: str | None, death_screen_class: str | None,
+                            event_weights: dict | None):
+        """Speichert coop_sync_class/coop_death_screen_class/coop_event_weights im Spiel-Profil
+        (config/games.json) - dieselbe Validierung wie beim Laden greift ueber _validate_game_entry."""
+        if name not in GAMES:
+            return {"ok": False, "error": f"Unbekanntes Spiel: {name}"}
+        if self.cancel_event is not None:
+            return {"ok": False, "error": "Es laeuft gerade ein Vorgang."}
+
+        sync_class = (sync_class or "").strip() or None
+        death_screen_class = (death_screen_class or "").strip() or None
+        weights = {}
+        for cls_name, weight in (event_weights or {}).items():
+            if cls_name == death_screen_class:
+                continue  # Death-Screen-Klasse ist bewusst aus der Ranking-Liste ausgeschlossen (siehe Roadmap #15)
+            try:
+                weight = float(weight)
+            except (TypeError, ValueError):
+                return {"ok": False, "error": f"Ungueltiges Gewicht fuer Klasse '{cls_name}'."}
+            if weight:
+                weights[cls_name] = weight
+
+        try:
+            with open(GAMES_CONFIG_FILE, "r", encoding="utf-8") as f:
+                raw = json.load(f)
+            entry = raw["games"][name]
+            entry["coop_sync_class"] = sync_class
+            entry["coop_death_screen_class"] = death_screen_class
+            entry["coop_event_weights"] = weights
+            with open(GAMES_CONFIG_FILE, "w", encoding="utf-8") as f:
+                json.dump(raw, f, indent=2, ensure_ascii=False)
+            reload_games()
+        except (OSError, ValueError, KeyError, GamesConfigError) as e:
+            return {"ok": False, "error": str(e)}
+
+        return {"ok": True, "gameInfo": self.get_game_info(name)}
+
+    def start_coop_export(self, perspectives: list, output_name: str = ""):
+        """
+        perspectives: [{"path": str, "syncMode": "yolo_class"|"manual_timecode",
+                         "manualValue": str}, ...] - perspectives[0] ist IMMER die
+        Anker-Perspektive (Reihenfolge entscheidet, siehe Roadmap Entscheidung #4).
+        """
+        if self.cancel_event is not None:
+            return {"ok": False, "error": "Es laeuft bereits ein Vorgang."}
+        if (err := self._require_model()):
+            return err
+        if not perspectives or len(perspectives) < 2:
+            return {"ok": False, "error": "Der COOP-Multicam-Cutter braucht mindestens 2 Perspektiven."}
+
+        specs = []
+        labels = {}
+        seen_paths = set()
+        for p in perspectives:
+            path = (p.get("path") or "").strip()
+            if not path or not os.path.isfile(path):
+                return {"ok": False, "error": f"Video nicht gefunden: {path or '(leer)'}"}
+            if path in seen_paths:
+                return {"ok": False, "error": f"Video mehrfach ausgewaehlt: {path}"}
+            seen_paths.add(path)
+
+            sync_mode = p.get("syncMode") or "yolo_class"
+            spec_kwargs = {"video_path": path, "sync_mode": sync_mode}
+            if sync_mode == "manual_timecode":
+                try:
+                    spec_kwargs["manual_timecode_sec"] = _parse_coop_timecode(p.get("manualValue"))
+                except ValueError as e:
+                    return {"ok": False, "error": f"Ungueltige Zeitangabe fuer {os.path.basename(path)}: {e}"}
+            specs.append(PerspectiveSyncSpec(**spec_kwargs))
+            labels[path] = p.get("label") or os.path.splitext(os.path.basename(path))[0]
+
+        name = (output_name or "").strip() or f"COOP_{self.current_game}_{time.strftime('%Y%m%d_%H%M%S')}"
+        name = re.sub(r'[\\/:*?"<>|]', "_", name)
+        output_path = os.path.join(COOP_OUTPUT_DIR, f"{name}.fcpxml")
+
+        self.cancel_event = threading.Event()
+        threading.Thread(
+            target=self._coop_export_worker,
+            args=(specs, labels, output_path, self.cancel_event),
+            daemon=True,
+        ).start()
+        return {"ok": True}
+
+    def _coop_export_worker(self, perspectives, labels, output_path, cancel_event):
+        real_stdout = sys.stdout
+        sys.stdout = _LogStream(self)
+        self._push("busy", True)
+        try:
+            os.makedirs(COOP_OUTPUT_DIR, exist_ok=True)
+            self._sync_model_path()
+            self._push("status", f"COOP-Multicam-Analyse ({len(perspectives)} Perspektiven) ...")
+
+            result = export_coop_multicam_fcpxml(
+                perspectives=perspectives,
+                cfg=self.cfg,
+                game_name=self.current_game,
+                output_path=output_path,
+                labels=labels,
+                progress_callback=lambda phase, pct: self._push("progress", {"phase": phase, "percent": pct}),
+                cancel_event=cancel_event,
+            )
+
+            self._push("status", "COOP-Export fertig")
+            self._push("done", {
+                "message": (
+                    f"{result['segment_count']} Director-Segmente, {len(perspectives)} Perspektiven-Spuren. "
+                    f"Datei: {output_path}"
+                ),
+            })
+        except Exception as e:
+            self._push("cancelled" if cancel_event.is_set() else "error", str(e))
+        finally:
+            sys.stdout = real_stdout
+            self.cancel_event = None
+            self._push("busy", False)
 
     def _bootstrap_worker(self, game_name, video_paths, cancel_event):
         real_stdout = sys.stdout
@@ -1638,6 +1780,22 @@ def api_delete_game():
 def api_edit_game():
     d = request.get_json(force=True)
     return jsonify(core.edit_game(d.get("name"), d.get("classes"), d.get("adaptiveThresholds")))
+
+
+# --- COOP-Multicam-Cutter: eigene Routen, getrennt vom klassischen Workflow ---
+
+@app.route("/api/coop/save_settings", methods=["POST"])
+def api_coop_save_settings():
+    d = request.get_json(force=True)
+    return jsonify(core.save_coop_settings(
+        d.get("name"), d.get("syncClass"), d.get("deathScreenClass"), d.get("eventWeights"),
+    ))
+
+
+@app.route("/api/coop/export", methods=["POST"])
+def api_coop_export():
+    d = request.get_json(force=True)
+    return jsonify(core.start_coop_export(d.get("perspectives", []), d.get("outputName") or ""))
 
 
 @app.route("/api/start_processing", methods=["POST"])

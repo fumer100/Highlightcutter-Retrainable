@@ -684,3 +684,89 @@ select {
 .toast-success { border-left-color: var(--success); }
 .toast-error   { border-left-color: var(--danger); }
 .toast-warn    { border-left-color: var(--warning); }
+
+/* ---------------- COOP-Multicam-Cutter (eigene, klar getrennte Ansicht) ---------------- */
+
+.btn-coop {
+  background: linear-gradient(90deg, #8e44ad, #5b8cff);
+  color: #fff;
+}
+.topbar-spacer { flex: 1 1 auto; }
+
+.coop-view { max-width: 980px; margin: 0 auto; padding: 16px 20px; }
+.coop-intro {
+  background: var(--bg-alt);
+  border: 1px solid var(--panel-border);
+  border-radius: 8px;
+  padding: 10px 14px;
+  margin-bottom: 16px;
+  font-size: 12.5px;
+  color: var(--text-dim);
+}
+.coop-panel { border-left: 4px solid #8e44ad; }
+
+.coop-perspective-list { list-style: none; margin: 0 0 10px; padding: 0; display: flex; flex-direction: column; gap: 8px; }
+.coop-perspective-item {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  background: var(--bg-alt);
+  border: 1px solid var(--panel-border);
+  border-radius: 8px;
+  padding: 8px 10px;
+  flex-wrap: wrap;
+}
+.coop-perspective-item.is-anchor { border-color: #8e44ad; }
+.coop-anchor-badge {
+  background: #8e44ad;
+  color: #fff;
+  font-size: 10.5px;
+  font-weight: 700;
+  border-radius: 4px;
+  padding: 2px 6px;
+  white-space: nowrap;
+}
+.coop-perspective-name { flex: 1 1 220px; min-width: 0; font-size: 12.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.coop-perspective-controls { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.coop-perspective-controls select,
+.coop-perspective-controls input[type="text"] {
+  background: var(--panel);
+  border: 1px solid var(--panel-border);
+  color: var(--text);
+  border-radius: 6px;
+  padding: 5px 8px;
+  font-size: 12px;
+}
+.coop-perspective-controls input[type="text"] { width: 110px; }
+.coop-order-btn, .coop-remove-btn {
+  background: var(--panel);
+  border: 1px solid var(--panel-border);
+  color: var(--text);
+  border-radius: 6px;
+  width: 26px;
+  height: 26px;
+  cursor: pointer;
+  font-size: 12px;
+}
+.coop-order-btn:disabled { opacity: 0.3; cursor: not-allowed; }
+.coop-remove-btn:hover { background: var(--danger); border-color: var(--danger); }
+
+.coop-settings-body.collapsed { display: none; }
+.coop-settings-body select {
+  background: var(--bg-alt);
+  border: 1px solid var(--panel-border);
+  color: var(--text);
+  border-radius: 6px;
+  padding: 7px 10px;
+  width: 100%;
+}
+.coop-weights-table { display: grid; grid-template-columns: minmax(0, 1fr) 90px; gap: 6px 10px; align-items: center; }
+.coop-weights-table .coop-weight-label { font-size: 12.5px; color: var(--text); }
+.coop-weights-table input[type="number"] {
+  background: var(--bg-alt);
+  border: 1px solid var(--panel-border);
+  color: var(--text);
+  border-radius: 6px;
+  padding: 5px 8px;
+  width: 100%;
+}
