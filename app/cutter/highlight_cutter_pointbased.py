@@ -55,6 +55,7 @@ import tempfile
 import threading
 import queue
 import concurrent.futures
+import hashlib
 from pathlib import Path
 from dataclasses import dataclass, field
 import json
@@ -101,6 +102,7 @@ class Config:
     yolo_confidence: float = 0.4
     yolo_target_classes: list = field(default_factory=lambda: ["event", "hitmarker"])
     yolo_batch_size: int = 8  # wie viele sample-Frames pro GPU-Forward-Pass gebuendelt werden
+    cache_yolo_analysis: bool = True  # YOLO-Treffer pro Video+Modell+Parameter cachen (spart GPU-Durchlauf bei erneuten Laeufen, z.B. FCPXML-Export mit anderen Cutter-Einstellungen)
 
     # --- Phase B: Clustering ---
     cluster_max_gap_sec: float = 1.75         # max. Abstand zwischen Punkten im selben Cluster
@@ -202,6 +204,70 @@ def compute_rms(video_path: str):
     return rms, times
 
 
+# ----------------------------------------------------------------------
+# YOLO-Erkennungs-Cache
+# ----------------------------------------------------------------------
+# Cacht die fertigen Zeitstempel+Klassen pro Video+Modell+YOLO-Parameter auf
+# der Platte. Solange sich Video, Modell und die YOLO-Einstellungen (Sample-
+# Rate, Konfidenz, Zielklassen) nicht aendern, wird der teure GPU-Durchlauf
+# uebersprungen - z.B. wenn nur "Cutter"-Einstellungen (Puffer, Scoring,
+# Export-Format) fuer einen erneuten Lauf/FCPXML-Export geaendert werden.
+
+_YOLO_CACHE_DIR = _PROJECT_ROOT / "cache" / "yolo_detections"
+
+
+def _yolo_cache_key(video_path: str, cfg: Config) -> str:
+    video_file = Path(video_path).resolve()
+    video_stat = video_file.stat()
+
+    model_path_str = "none"
+    model_mtime = 0.0
+    if cfg.yolo_model_path:
+        model_file = Path(cfg.yolo_model_path)
+        if model_file.exists():
+            model_path_str = str(model_file.resolve())
+            model_mtime = model_file.stat().st_mtime
+
+    raw = "|".join([
+        str(video_file),
+        str(video_stat.st_size),
+        str(video_stat.st_mtime),
+        model_path_str,
+        str(model_mtime),
+        str(cfg.yolo_sample_every_n_frames),
+        str(cfg.yolo_confidence),
+        ",".join(sorted(cfg.yolo_target_classes or [])),
+    ])
+    return hashlib.sha1(raw.encode("utf-8")).hexdigest()
+
+
+def _load_yolo_cache(video_path: str, cfg: Config) -> dict | None:
+    if not cfg.cache_yolo_analysis:
+        return None
+    path = _YOLO_CACHE_DIR / f"{_yolo_cache_key(video_path, cfg)}.json"
+    if not path.exists():
+        return None
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            raw = json.load(f)
+        return {float(t): set(names) for t, names in raw.items()}
+    except Exception:
+        return None
+
+
+def _save_yolo_cache(video_path: str, cfg: Config, detections: dict) -> None:
+    if not cfg.cache_yolo_analysis:
+        return
+    try:
+        _YOLO_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+        path = _YOLO_CACHE_DIR / f"{_yolo_cache_key(video_path, cfg)}.json"
+        serializable = {str(t): sorted(names) for t, names in detections.items()}
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(serializable, f)
+    except Exception as e:
+        print(f"[YOLO] Cache konnte nicht gespeichert werden: {e}")
+
+
 def _run_yolo_batch(model, batch, cfg, event_times, fps):
     """Fuehrt einen gebuendelten GPU-Forward-Pass fuer mehrere Sample-Frames aus."""
     frame_indices = [idx for idx, _ in batch]
@@ -241,6 +307,14 @@ def preload_yolo_detections(video_path: str, cfg: Config, progress_callback=None
     if cfg.yolo_model_path is None or YOLO is None:
         print("[YOLO] Kein Modell konfiguriert - YOLO uebersprungen.")
         return {}
+
+    cached = _load_yolo_cache(video_path, cfg)
+    if cached is not None:
+        print(f"[YOLO] Cache-Treffer: {len(cached)} Event-Zeitstempel wiederverwendet "
+              f"(kein erneuter GPU-Durchlauf noetig).")
+        if progress_callback is not None:
+            progress_callback("YOLO-Analyse", 100.0)
+        return cached
 
     print(f"[YOLO] Lade Modell: {cfg.yolo_model_path}")
     device = "cuda" if torch.cuda.is_available() else "cpu"
@@ -314,6 +388,7 @@ def preload_yolo_detections(video_path: str, cfg: Config, progress_callback=None
         raise RuntimeError("Vorgang abgebrochen.")
 
     print(f"[YOLO] {len(event_times)} Event-Zeitstempel gefunden.")
+    _save_yolo_cache(video_path, cfg, event_times)
     if progress_callback is not None:
         progress_callback("YOLO-Analyse", 100.0)
     return event_times
