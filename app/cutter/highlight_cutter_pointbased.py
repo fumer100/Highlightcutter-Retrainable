@@ -191,6 +191,12 @@ class Config:
     coop_death_screen_penalty: float = 1000.0  # weiche, sehr negative Gewichtung waehrend Death-Screen (kein hartes Veto)
     coop_anchor_idle_bonus: float = 0.01  # kleiner Bonus auf den Anker-Score pro Bin (Flaute-Verhalten statt Gleichstand-Sprung)
     coop_switch_penalty: float = 5.0  # "Regie-Stil"-Regler der DP: hoeher = ruhigerer Schnitt, weniger Perspektivwechsel
+    # sync_mode="audio_correlation": Sync-Offset per Kreuzkorrelation der Lautstaerke-Huellkurve
+    # (RMS), ohne trainierte YOLO-Klasse - z.B. wenn alle Spieler kurz vor dem Match etwas sagen.
+    coop_audio_calibration_window_sec: float = 15.0  # wie viele Sekunden vom Anfang jeder Aufnahme geladen werden
+    coop_audio_calibration_retry_window_sec: float = 45.0  # groesseres Fenster, falls die Konfidenz zu niedrig ist
+    coop_audio_max_lag_sec: float = 15.0  # gesuchter Versatz-Bereich (deckt Aufnahme-Start-Unkoordiniertheit ab)
+    coop_audio_min_confidence: float = 0.3  # darunter gilt die Korrelation als zu unsicher (0-1)
 
 
 def fmt_time(sec: float) -> str:

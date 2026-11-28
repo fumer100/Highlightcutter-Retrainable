@@ -1798,17 +1798,36 @@ function renderCoopPerspectives() {
   const perspectives = state.coop.perspectives;
   empty.style.display = perspectives.length ? "none" : "flex";
 
+  // Die Anker-Perspektive (erste Zeile) kann nicht per Audio-Korrelation
+  // synchronisiert werden (sie ist die Referenz) - falls eine Perspektive mit
+  // diesem Modus per Umsortieren zum Anker wird, auf "Auto" zuruecksetzen.
+  if (perspectives[0] && perspectives[0].syncMode === "audio_correlation") {
+    perspectives[0].syncMode = "yolo_class";
+  }
+
   list.innerHTML = perspectives.map((p, idx) => {
     const fileName = p.path.split(/[\\/]/).pop();
+    const isAnchor = idx === 0;
     const manualVisible = p.syncMode === "manual_timecode";
+    // Die Anker-Perspektive kann nicht per Audio-Korrelation synchronisiert werden -
+    // sie IST die Referenz, gegen die alle anderen Perspektiven korreliert werden.
+    // Stattdessen bekommt NUR der Anker eine Sammel-Aktion: einmal gewaehlt, wird
+    // bei allen ANDEREN Zeilen direkt "Audio-Kalibrierung" eingestellt (kein
+    // Zustand der Anker-Zeile selbst - die springt danach auf "Auto" zurueck).
+    const audioOption = isAnchor
+      ? (perspectives.length > 1
+          ? `<option value="audio_correlation_bulk" title="Stellt bei allen anderen Perspektiven direkt 'Audio-Kalibrierung' ein">🎧 Audio-Kalibrierung fuer alle anderen uebernehmen</option>`
+          : "")
+      : `<option value="audio_correlation" ${p.syncMode === "audio_correlation" ? "selected" : ""}>Audio-Kalibrierung (automatisch)</option>`;
     return `
-      <li class="coop-perspective-item ${idx === 0 ? "is-anchor" : ""}" data-idx="${idx}">
-        ${idx === 0 ? '<span class="coop-anchor-badge">⚓ ANKER</span>' : `<span>#${idx + 1}</span>`}
+      <li class="coop-perspective-item ${isAnchor ? "is-anchor" : ""}" data-idx="${idx}">
+        ${isAnchor ? '<span class="coop-anchor-badge">⚓ ANKER</span>' : `<span>#${idx + 1}</span>`}
         <span class="coop-perspective-name" title="${coopEsc(p.path)}">${coopEsc(fileName)}</span>
         <div class="coop-perspective-controls">
           <select class="coop-sync-mode-select">
-            <option value="yolo_class" ${!manualVisible ? "selected" : ""}>Auto (Sync-Klasse)</option>
+            <option value="yolo_class" ${p.syncMode === "yolo_class" ? "selected" : ""}>Auto (Sync-Klasse)</option>
             <option value="manual_timecode" ${manualVisible ? "selected" : ""}>Manuell (MM:SS)</option>
+            ${audioOption}
           </select>
           <input type="text" class="coop-manual-value" placeholder="MM:SS" value="${coopEsc(p.manualValue || "")}"
                  style="${manualVisible ? "" : "display:none"}">
@@ -1823,6 +1842,15 @@ function renderCoopPerspectives() {
     const idx = parseInt(li.dataset.idx, 10);
 
     li.querySelector(".coop-sync-mode-select").addEventListener("change", (e) => {
+      if (idx === 0 && e.target.value === "audio_correlation_bulk") {
+        // Sammel-Aktion statt Zustand: alle ANDEREN Perspektiven direkt auf
+        // Audio-Kalibrierung umstellen, der Anker selbst bleibt bei "Auto".
+        state.coop.perspectives.forEach((p, i) => {
+          if (i > 0) p.syncMode = "audio_correlation";
+        });
+        renderCoopPerspectives();
+        return;
+      }
       state.coop.perspectives[idx].syncMode = e.target.value;
       renderCoopPerspectives();
     });

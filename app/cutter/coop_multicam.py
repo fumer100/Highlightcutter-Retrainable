@@ -13,6 +13,9 @@ Ablauf:
      preload_yolo_detections/_yolo_cache_key).
   2. Sync-Offsets berechnen (Anker = perspectives[anchor_index], per
      Vorgabe die erste Perspektive - siehe coop_sync.compute_perspective_offsets).
+     Fuer sync_mode="audio_correlation" wird app/cutter/coop_audio_sync.py
+     als Resolver injiziert (Kreuzkorrelation der Lautstaerke-Huellkurve,
+     keine YOLO-Klasse noetig).
   3. Erkennungen + Verfuegbarkeitsfenster jeder Perspektive auf die globale
      (Anker-)Zeitachse umrechnen. Die globale Zeitachse umfasst [0, Dauer
      der Anker-Perspektive] - der Anker "laeuft immer zuerst" (Entscheidung #4).
@@ -37,6 +40,7 @@ from pathlib import Path
 
 from config.games import GAMES
 
+from app.cutter.coop_audio_sync import compute_audio_correlation_offset
 from app.cutter.coop_director import (
     PerspectiveTimeline,
     build_action_score,
@@ -140,9 +144,22 @@ def analyze_coop_match(
         )
         durations_by_video[spec.video_path] = get_video_duration(spec.video_path)
 
+    def _audio_correlation_resolver(anchor_path: str, other_path: str) -> float:
+        result = compute_audio_correlation_offset(
+            anchor_path, other_path,
+            window_sec=cfg.coop_audio_calibration_window_sec,
+            retry_window_sec=cfg.coop_audio_calibration_retry_window_sec,
+            max_lag_sec=cfg.coop_audio_max_lag_sec,
+            min_confidence=cfg.coop_audio_min_confidence,
+        )
+        print(f"[COOP-Sync] Audio-Kalibrierung '{other_path}': Offset {result['offset']:.2f}s, "
+              f"Konfidenz {result['confidence']:.2f} (Fenster {result['window_used_sec']:.0f}s).")
+        return result["offset"]
+
     offsets = compute_perspective_offsets(
         perspectives, detections_by_video, sync_class=game.coop_sync_class,
         group_gap_sec=cfg.coop_sync_group_gap_sec, anchor_index=anchor_index,
+        audio_correlation_resolver=_audio_correlation_resolver,
     )
 
     anchor_video = perspectives[anchor_index].video_path

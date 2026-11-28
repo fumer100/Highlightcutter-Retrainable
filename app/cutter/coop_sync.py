@@ -5,15 +5,22 @@ Bringt 2..n Perspektiven-Videos eines gemeinsamen Coop-Matches auf eine
 gemeinsame (globale) Zeitachse, BEVOR irgendein Action-Signal/Director
 berechnet wird.
 
-Zwei Sync-Modi pro Perspektive (individuell waehlbar, siehe
-docs/coop-multicam-cutter-roadmap.md Entscheidung #1-#3):
+Drei Sync-Modi pro Perspektive (individuell waehlbar, siehe
+docs/coop-multicam-cutter-roadmap.md Entscheidung #1-#3/#22):
 
-  "yolo_class"      - der Zeitpunkt des N-ten (stabilen) Vorkommens einer
-                       pro Spiel fest hinterlegten YOLO-Klasse
-                       (Game.coop_sync_class) dient als Sync-Punkt.
-  "manual_timecode" - der Nutzer gibt den Sync-Zeitpunkt direkt als Sekunden
-                       (MM:SS) vor - Override/Fallback, falls die Automatik
-                       fehlt oder falsch liegt.
+  "yolo_class"         - der Zeitpunkt des N-ten (stabilen) Vorkommens einer
+                         pro Spiel fest hinterlegten YOLO-Klasse
+                         (Game.coop_sync_class) dient als Sync-Punkt.
+  "manual_timecode"    - der Nutzer gibt den Sync-Zeitpunkt direkt als
+                         Sekunden (MM:SS) vor - Override/Fallback, falls
+                         die Automatik fehlt oder falsch liegt.
+  "audio_correlation"  - der Offset wird per Kreuzkorrelation der
+                         Lautstaerke-Huellkurve (RMS) der ersten paar
+                         Sekunden beider Aufnahmen berechnet - braucht
+                         KEINE YOLO-Klasse, funktioniert spielunabhaengig
+                         (siehe app/cutter/coop_audio_sync.py). Fuer die
+                         ANKER-Perspektive nicht zulaessig (nichts, wogegen
+                         man sie korrelieren wuerde - sie ist die Referenz).
 
 Die ERSTE Perspektive in der Liste ist immer die Anker-Spur (Entscheidung
 #4): ihre native Zeitachse ist die globale Zeitachse, ihr Offset ist immer
@@ -23,12 +30,14 @@ Die ERSTE Perspektive in der Liste ist immer die Anker-Spur (Entscheidung
 """
 
 from dataclasses import dataclass
+from typing import Callable
 
 
 class SyncError(ValueError):
     """Der Sync-Zeitpunkt einer Perspektive konnte nicht bestimmt werden
     (z.B. Sync-Klasse nicht konfiguriert/nicht gefunden, zu wenige
-    Vorkommen fuer den angeforderten sync_occurrence_index)."""
+    Vorkommen fuer den angeforderten sync_occurrence_index, oder
+    Audio-Kalibrierung zu unsicher)."""
     pass
 
 
@@ -36,7 +45,7 @@ class SyncError(ValueError):
 class PerspectiveSyncSpec:
     """Sync-Konfiguration einer einzelnen Perspektive."""
     video_path: str
-    sync_mode: str = "yolo_class"  # "yolo_class" | "manual_timecode"
+    sync_mode: str = "yolo_class"  # "yolo_class" | "manual_timecode" | "audio_correlation"
     # Nur bei sync_mode == "manual_timecode" genutzt.
     manual_timecode_sec: float | None = None
     # Nur bei sync_mode == "yolo_class" genutzt: welches Vorkommen der
@@ -86,8 +95,10 @@ def resolve_sync_time(
 
     if spec.sync_mode != "yolo_class":
         raise SyncError(
-            f"Perspektive '{spec.video_path}': unbekannter sync_mode {spec.sync_mode!r} "
-            f"(erwartet 'yolo_class' oder 'manual_timecode')."
+            f"Perspektive '{spec.video_path}': sync_mode {spec.sync_mode!r} wird von "
+            f"resolve_sync_time() nicht unterstuetzt (erwartet 'yolo_class' oder "
+            f"'manual_timecode' - 'audio_correlation' wird direkt in "
+            f"compute_perspective_offsets() behandelt)."
         )
 
     if not sync_class:
@@ -116,6 +127,7 @@ def compute_perspective_offsets(
     sync_class: str | None,
     group_gap_sec: float = 1.0,
     anchor_index: int = 0,
+    audio_correlation_resolver: Callable[[str, str], float] | None = None,
 ) -> dict[str, float]:
     """Berechnet fuer jede Perspektive den Offset relativ zur Anker-Perspektive.
 
@@ -123,6 +135,13 @@ def compute_perspective_offsets(
     Anker-Perspektive (perspectives[anchor_index], per Vorgabe immer die
     erste) bekommt dadurch immer Offset 0.0 - ihre native Zeitachse WIRD die
     globale Zeitachse.
+
+    audio_correlation_resolver: nur noetig, wenn mindestens eine Perspektive
+    sync_mode="audio_correlation" nutzt - Callable(anchor_video_path,
+    other_video_path) -> offset_sec. Bewusst injiziert statt hier direkt
+    numpy/librosa zu importieren: dieses Modul bleibt dadurch leichtgewichtig
+    und ohne Video-/Audio-Abhaengigkeit (die eigentliche Berechnung lebt in
+    app/cutter/coop_audio_sync.py).
     """
     if not perspectives:
         return {}
@@ -132,12 +151,41 @@ def compute_perspective_offsets(
         )
 
     anchor = perspectives[anchor_index]
-    anchor_sync_t = resolve_sync_time(
-        anchor, detections_by_video.get(anchor.video_path), sync_class, group_gap_sec
-    )
+    if anchor.sync_mode == "audio_correlation":
+        raise SyncError(
+            f"Die Anker-Perspektive ('{anchor.video_path}') kann nicht per "
+            f"'audio_correlation' synchronisiert werden - sie ist die Referenz, gegen "
+            f"die alle anderen Perspektiven korreliert werden."
+        )
 
-    offsets: dict[str, float] = {}
+    # anchor_sync_t wird NUR gebraucht, wenn mindestens eine andere Perspektive
+    # per yolo_class/manual_timecode synchronisiert wird (deren Offset = eigener
+    # Sync-Zeitpunkt MINUS anchor_sync_t). Reine audio_correlation-Perspektiven
+    # brauchen das gar nicht (ihr Offset kommt direkt aus der Kreuzkorrelation) -
+    # also nicht unnoetig von der Anker-Perspektive eine Sync-Klasse/einen
+    # manuellen Zeitstempel verlangen, wenn sie dafuer gar nicht gebraucht wird.
+    needs_anchor_sync_t = any(
+        spec.video_path != anchor.video_path and spec.sync_mode != "audio_correlation"
+        for spec in perspectives
+    )
+    anchor_sync_t = None
+    if needs_anchor_sync_t:
+        anchor_sync_t = resolve_sync_time(
+            anchor, detections_by_video.get(anchor.video_path), sync_class, group_gap_sec
+        )
+
+    offsets: dict[str, float] = {anchor.video_path: 0.0}
     for spec in perspectives:
+        if spec.video_path == anchor.video_path:
+            continue
+        if spec.sync_mode == "audio_correlation":
+            if audio_correlation_resolver is None:
+                raise SyncError(
+                    f"Perspektive '{spec.video_path}': sync_mode='audio_correlation', aber "
+                    f"kein audio_correlation_resolver uebergeben."
+                )
+            offsets[spec.video_path] = audio_correlation_resolver(anchor.video_path, spec.video_path)
+            continue
         local_sync_t = resolve_sync_time(
             spec, detections_by_video.get(spec.video_path), sync_class, group_gap_sec
         )

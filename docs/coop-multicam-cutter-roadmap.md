@@ -152,6 +152,9 @@ Action-Signal `score_i(t)` einer Perspektive baut sich daraus auf:
 | 19 | Export-Zielformat: **FCPXML**, und zwar nach Moeglichkeit mit **einer eigenen Videospur pro Perspektive** (siehe 4.1 fuer die genaue Spur-Architektur) | ✅ entschieden |
 | 20 | Reihenfolge: **Code wird jetzt geschrieben**, obwohl noch keinem Spiel eine Sync-Marker- oder Death-Screen-Klasse hinterlegt ist - diese Klassennamen werden **spaeter nachgereicht** (die Felder/Funktionen muessen also generisch mit beliebigen Klassennamen arbeiten, ohne dass sie beim Implementieren schon bekannt sind) | ✅ entschieden |
 | 21 | Zusaetzlich zur FCPXML wird ein **Entscheidungs-Log** (Textdatei) geschrieben, das pro Segment erklaert: ausloesende YOLO-Klasse(n) + Gewicht + Anzahl, Score-Vergleich zur naechstbesten Alternative, und Ausnahmefaelle (Death-Screen/Leerlauf-Anker-Default/Nichtverfuegbarkeit) | ✅ entschieden |
+| 22 | Dritter Sync-Modus **`audio_correlation`**: Offset per Kreuzkorrelation der Lautstaerke-HUELLKURVE (RMS, nicht absolute dB-Werte) zwischen Anker und jeder anderen Perspektive - braucht keine trainierte YOLO-Klasse, funktioniert spielunabhaengig (siehe 4.3 fuer die Mechanik) | ✅ entschieden |
+| 23 | Die Korrelation laeuft nur auf einem **kurzen Kalibrierungsfenster am Anfang** jeder Aufnahme (nicht ueber das ganze Match) - billiger und eindeutiger, besonders wenn bewusst ein gemeinsames Audio-Ereignis provoziert wird (z.B. "Ich starte jetzt die Aufnahme" sagen). Bei niedriger Konfidenz automatischer Retry mit groesserem Fenster, danach Fehler (Fallback: manuell/YOLO-Klasse) | ✅ entschieden |
+| 24 | UI: Die Anker-Zeile selbst kann `audio_correlation` nicht als Zustand haben (sie ist die Referenz), bekommt stattdessen eine **Sammel-Aktion im eigenen Dropdown** ("🎧 Audio-Kalibrierung fuer alle anderen uebernehmen") - einmal am Anker gewaehlt, wird direkt bei **allen anderen** Perspektiven-Zeilen Audio-Kalibrierung eingestellt, statt es Zeile fuer Zeile einzeln umzustellen. Die Anker-Zeile selbst springt danach visuell zurueck auf "Auto" (ihr echter, aber ungenutzter Default) | ✅ entschieden |
 
 ### 4.1 FCPXML-Spur-Architektur (Verfeinerung von #19)
 
@@ -198,14 +201,60 @@ Technisch: `coop_director.explain_segments()` (reine, testbare Funktion)
 baut die strukturierten Daten, `coop_multicam.format_decision_log()` formatiert
 sie zu Text, `export_coop_multicam_fcpxml()` schreibt die Datei.
 
-### 4.3 Weitere Brainstorming-Ideen (nicht priorisiert)
+### 4.3 Audio-Kalibrierung (Verfeinerung von #22/#23)
+
+Dritter Sync-Modus `sync_mode="audio_correlation"` - braucht keine
+trainierte YOLO-Klasse, funktioniert fuer jedes Spiel sofort:
+
+- Statt absoluter dB-Werte (die je nach Mikro/Spiel-Lautstaerke-Einstellung
+  pro Aufnahme unterschiedlich sind) wird nur die **Form/Huellkurve** des
+  Lautstaerkeverlaufs (RMS) verglichen - z-normalisiert, damit nur die
+  Form zaehlt, nicht der Pegel.
+- Es wird NUR ein **kurzes Kalibrierungsfenster am Anfang** jeder Aufnahme
+  geladen (Default 15s), nicht das ganze Match - schneller und vor allem
+  eindeutiger (keine Gefahr, irgendwo mitten im langen Match einen
+  aehnlich klingenden, aber falschen Moment zu finden).
+- Funktioniert am besten mit einem **bewussten gemeinsamen Audio-Ereignis**
+  kurz nach Aufnahmestart (z.B. ein Spieler sagt "Ich starte jetzt die
+  Aufnahme") - das ist eine Aufnahme-Konvention, keine Code-Anforderung.
+- **Konfidenz-Check**: wie eindeutig sich der gefundene Korrelations-Peak
+  von der naechstbesten Alternative abhebt (0-1). Bei niedriger Konfidenz
+  automatischer Retry mit einem groesseren Fenster (Default 45s); wenn
+  auch das unsicher bleibt, wird ein klarer Fehler geworfen statt einen
+  unsicheren Treffer stillschweigend zu uebernehmen - dann muss die
+  Perspektive stattdessen manuell oder per YOLO-Sync-Klasse synchronisiert
+  werden.
+- Die Anker-Perspektive kann NICHT per `audio_correlation` synchronisiert
+  werden (es gibt nichts, wogegen man sie korrelieren wuerde - sie ist die
+  Referenz).
+- **Wenn ALLE anderen Perspektiven per `audio_correlation` synchronisiert
+  werden**, braucht die Anker-Perspektive selbst **keine** Sync-Klasse und
+  **keinen** manuellen Zeitstempel - ihr eigener Sync-Zeitpunkt wird nur
+  berechnet (und damit nur dann gebraucht/validiert), wenn mindestens eine
+  andere Perspektive per `yolo_class`/`manual_timecode` synchronisiert wird.
+  Default-Einstellungen am Anker reichen also, solange ausschliesslich
+  Audio-Kalibrierung genutzt wird.
+- **UI-Komfort (#24)**: statt das bei jeder Perspektive einzeln umzustellen,
+  gibt es am Anker eine Sammel-Aktion ("🎧 Audio-Kalibrierung fuer alle
+  anderen uebernehmen"), die alle anderen Zeilen auf einen Schlag umstellt.
+
+Technisch: `app/cutter/coop_audio_sync.py` (eigenes Modul mit
+numpy/librosa-Abhaengigkeit, damit `coop_sync.py` weiterhin leichtgewichtig
+bleibt) - `load_calibration_rms()`, `find_best_lag()` (z-normalisierte
+Kreuzkorrelation + Konfidenz), `compute_audio_correlation_offset()`
+(Retry-Logik). `coop_sync.compute_perspective_offsets()` bekommt dafuer
+einen injizierten `audio_correlation_resolver`-Callback, damit die
+Audio-/Video-Abhaengigkeit nicht in das sonst dependency-freie
+`coop_sync.py` wandert; der Anker-Sync-Zeitpunkt wird dabei bewusst nur
+LAZY berechnet (siehe Punkt oben).
+
+### 4.4 Weitere Brainstorming-Ideen (nicht priorisiert)
 
 - Killer- vs. Opfer-Perspektive bevorzugen (falls beide denselben Kill
   getrennt triggern)
 - Sprachreaktionen (Whisper-Transkript) als Tie-Breaker bei knappen Scores
 - Globales LLM-Nachscoring ueber die fertige Multicam-Timeline (nicht nur
   pro Clip)
-- Audio-Cross-Correlation als Sanity-Check/Fallback neben dem YOLO-Sync
 
 ---
 
@@ -235,7 +284,14 @@ Review-Queue, Auto-Train-Threshold).
   - `coop_event_weights` - Dict `Klasse -> numerisches Gewicht` fuers
     Action-Signal (#13/#14), darf `coop_death_screen_class` nicht enthalten
 - ✅ `app/cutter/coop_sync.py` - `PerspectiveSyncSpec`, `resolve_sync_time`,
-  `compute_perspective_offsets`, `to_global_time`/`to_local_time`.
+  `compute_perspective_offsets` (inkl. injizierbarem
+  `audio_correlation_resolver`-Callback fuer den dritten Sync-Modus, #22/#23
+  - haelt dieses Modul selbst dependency-frei), `to_global_time`/`to_local_time`.
+- ✅ `app/cutter/coop_audio_sync.py` - `load_calibration_rms()`,
+  `find_best_lag()` (z-normalisierte Kreuzkorrelation der RMS-Huellkurve +
+  Konfidenz), `compute_audio_correlation_offset()` (Retry mit groesserem
+  Fenster bei niedriger Konfidenz, sonst `SyncError`) - dritter Sync-Modus
+  `audio_correlation`, braucht keine trainierte YOLO-Klasse (#22/#23).
 - ✅ `app/cutter/coop_director.py` - kontinuierliches gewichtetes
   Action-Signal pro Perspektive (`build_action_score`, inkl.
   Death-Screen-Zustandsmaschine und Verfuegbarkeitsfenster),
@@ -272,7 +328,9 @@ Review-Queue, Auto-Train-Threshold).
   Review-/Dataset-Ansicht):
   - Perspektiven-Liste (hinzufuegen/entfernen/umsortieren per
     Pfeil-Buttons - erste Zeile = Anker), pro Zeile Umschalter
-    Auto-Sync-Klasse ↔ manueller MM:SS-Zeitstempel (Entscheidung #2/#3).
+    Auto-Sync-Klasse ↔ manueller MM:SS-Zeitstempel ↔ Audio-Kalibrierung
+    (Entscheidung #2/#3/#22; Audio-Kalibrierung ist fuer die Anker-Zeile
+    nicht waehlbar).
   - COOP-Einstellungen pro Spiel: Sync-Klasse-Dropdown,
     Death-Screen-Klasse-Dropdown, Event-Gewichte-Tabelle (direkte
     Zahlen-Gewichte, Entscheidung #13) - speichert ueber
@@ -284,7 +342,8 @@ Review-Queue, Auto-Train-Threshold).
     ueber dieselbe SSE-Verbindung `/api/events`).
 
 Tests: `tests/test_coop_sync.py`, `tests/test_coop_director.py`,
-`tests/test_coop_multicam.py`, `tests/test_fcpxml_multicam.py` (58 Tests,
+`tests/test_coop_multicam.py`, `tests/test_fcpxml_multicam.py`,
+`tests/test_coop_audio_sync.py` (72 Tests,
 alle gemockt - keine echten Videos/YOLO-Modelle noetig). Die neuen
 WebUI-Routen (`/api/coop/save_settings`, `/api/coop/export`) wurden
 zusaetzlich live gegen den echten Flask-Server getestet (inkl. Schreiben/
@@ -296,7 +355,7 @@ Zuruecksetzen von `config/games.json`).
 
 Keine blockierenden offenen Fragen mehr (Drift-Korrektur, Export-Format und
 Coding-Reihenfolge sind in Abschnitt 4 entschieden). Nicht priorisierte
-Erweiterungsideen stehen weiterhin in Abschnitt 4.3 und werden bei Bedarf
+Erweiterungsideen stehen weiterhin in Abschnitt 4.4 und werden bei Bedarf
 spaeter aufgegriffen.
 
 **Bekannte Luecke in der UI (noch nicht umgesetzt):** Die in Entscheidung

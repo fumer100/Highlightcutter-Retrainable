@@ -141,6 +141,49 @@ class AnalyzeCoopMatchEndToEndTest(unittest.TestCase):
         self.assertTrue(all(s["global_start"] >= 6.0 for s in anchor_segments))
 
 
+class AudioCorrelationSyncIntegrationTest(unittest.TestCase):
+    """Verdrahtung von sync_mode='audio_correlation' durch analyze_coop_match()
+    bis zum fertigen Offset - compute_audio_correlation_offset wird gemockt
+    (keine echten Audiodateien noetig, das Modul selbst ist in
+    test_coop_audio_sync.py separat getestet)."""
+
+    def setUp(self):
+        _register_game("CoopAudioCorrelation", coop_sync_class=None, coop_death_screen_class=None,
+                        coop_event_weights={"Kill": 100.0})
+
+        fake_detections = {"anchor.mp4": {}, "p2.mp4": {5.0: {"Kill"}}}
+        fake_durations = {"anchor.mp4": 10.0, "p2.mp4": 10.0}
+
+        def fake_preload(video_path, cfg, progress_callback=None, cancel_event=None):
+            return fake_detections[video_path]
+
+        def fake_duration(video_path):
+            return fake_durations[video_path]
+
+        for target, fake in [("preload_yolo_detections", fake_preload), ("get_video_duration", fake_duration)]:
+            p = patch.object(cm, target, fake)
+            p.start()
+            self.addCleanup(p.stop)
+
+    def test_analyze_coop_match_uses_audio_correlation_offset(self):
+        def fake_audio_offset(anchor_path, other_path, **kwargs):
+            self.assertEqual(anchor_path, "anchor.mp4")
+            self.assertEqual(other_path, "p2.mp4")
+            return {"offset": 3.5, "confidence": 0.95, "window_used_sec": 15.0}
+
+        perspectives = [
+            PerspectiveSyncSpec(video_path="anchor.mp4", sync_mode="manual_timecode", manual_timecode_sec=0.0),
+            PerspectiveSyncSpec(video_path="p2.mp4", sync_mode="audio_correlation"),
+        ]
+        cfg = Config(coop_bin_size_sec=1.0)
+
+        with patch.object(cm, "compute_audio_correlation_offset", fake_audio_offset):
+            result = cm.analyze_coop_match(perspectives, cfg, "CoopAudioCorrelation")
+
+        self.assertEqual(result["offsets"]["anchor.mp4"], 0.0)
+        self.assertEqual(result["offsets"]["p2.mp4"], 3.5)
+
+
 class ExportCoopMulticamFcpxmlTest(unittest.TestCase):
     """Verdrahtung analyze_coop_match() -> build_fcpxml_multicam() ->
     Datei schreiben, komplett gemockt (preload_yolo_detections,
