@@ -46,7 +46,7 @@ Das Gesamtproblem zerfaellt in vier Teilprobleme:
 | 9 | Director-Algorithmus: direkt **Dynamische Programmierung/Viterbi** (keine Greedy+Hysterese-Zwischenstufe als MVP) | ✅ entschieden |
 | 10 | Tie-Break-Regel "bei Gleichstand immer Anker" gilt **nur** als deterministischer Tie-Breaker bei echtem numerischem Gleichstand im DP-Backtracking. Das Idle/Flaute-Verhalten (keine Perspektive hat Action) wird **separat** ueber einen leichten Anker-Bonus/asymmetrische Switch-Penalty geloest, damit es bei jeder Flaute NICHT staendig zurueck zum Anker springt | ✅ entschieden |
 | 11 | Death-Screen-Klasse bekommt eine **weiche, sehr negative Gewichtung** (kein hartes Veto - wird nur gezeigt, wenn wirklich nichts Besseres da ist) | ✅ entschieden |
-| 12 | Unterdrueckung der Death-Screen-Perspektive ist **zustandsbasiert**: solange das Death-Screen-Event (wiederkehrend) erkannt wird, bleibt die Perspektive gesperrt; erst wenn es **3 Sekunden lang nicht mehr** erkannt wurde, gilt die Perspektive wieder als verfuegbar (keine feste Pre/Post-Puffer-Fensterlaenge, sondern eine fortlaufende Anwesenheits-Abfrage) | ✅ entschieden |
+| 12 | Unterdrueckung der Death-Screen-Perspektive ist **zustandsbasiert**: solange das Death-Screen-Event (wiederkehrend) erkannt wird, bleibt die Perspektive gesperrt; erst wenn es **3 Sekunden lang nicht mehr** erkannt wurde, gilt die Perspektive wieder als verfuegbar (keine feste Pre/Post-Puffer-Fensterlaenge, sondern eine fortlaufende Anwesenheits-Abfrage) | ✅ entschieden | *FRAGW{RDIG}*
 | 13 | Event-Ranking pro Spiel als **direkte numerische Gewichte** (kein Drag-and-Drop/ordinales Ranking - zumindest vorerst) | ✅ entschieden |
 | 14 | Die Gewichte werden **pro Spiel im Spiel-Profil kalibriert und persistiert** (analog zur bestehenden `games.json`-Struktur, z.B. neben `event_classes`) | ✅ entschieden |
 | 15 | Die als Death-Screen ausgewaehlte Klasse wird **automatisch aus der normalen Ranking-Liste ausgeschlossen** (keine doppelte/widerspruechliche Konfiguration derselben Klasse) | ✅ entschieden |
@@ -151,6 +151,7 @@ Action-Signal `score_i(t)` einer Perspektive baut sich daraus auf:
 | 18 | Drift-Korrektur (Offset+Scale per Regression) wird **vorerst nicht umgesetzt** (reiner konstanter Offset reicht fuer jetzt) - als spaetere Erweiterung vorgemerkt, falls bei langen Matches sichtbarer Drift auftritt | ✅ entschieden (zurueckgestellt) |
 | 19 | Export-Zielformat: **FCPXML**, und zwar nach Moeglichkeit mit **einer eigenen Videospur pro Perspektive** (siehe 4.1 fuer die genaue Spur-Architektur) | ✅ entschieden |
 | 20 | Reihenfolge: **Code wird jetzt geschrieben**, obwohl noch keinem Spiel eine Sync-Marker- oder Death-Screen-Klasse hinterlegt ist - diese Klassennamen werden **spaeter nachgereicht** (die Felder/Funktionen muessen also generisch mit beliebigen Klassennamen arbeiten, ohne dass sie beim Implementieren schon bekannt sind) | ✅ entschieden |
+| 21 | Zusaetzlich zur FCPXML wird ein **Entscheidungs-Log** (Textdatei) geschrieben, das pro Segment erklaert: ausloesende YOLO-Klasse(n) + Gewicht + Anzahl, Score-Vergleich zur naechstbesten Alternative, und Ausnahmefaelle (Death-Screen/Leerlauf-Anker-Default/Nichtverfuegbarkeit) | ✅ entschieden |
 
 ### 4.1 FCPXML-Spur-Architektur (Verfeinerung von #19)
 
@@ -174,7 +175,30 @@ Damit bleibt die Erzeugung bei den bereits vorhandenen, robusten
 `asset-clip`-Bausteinen aus `build_fcpxml()` - nur auf mehrere Spuren/Assets
 verteilt statt einer.
 
-### 4.2 Weitere Brainstorming-Ideen (nicht priorisiert)
+### 4.2 Entscheidungs-Log (Verfeinerung von #21)
+
+Neben der `.fcpxml` wird eine `..._decision_log.txt` geschrieben (gleicher
+Dateiname-Stamm, analog zu den `_log.txt`/`_final_timeline.txt`-Sidecar-
+Dateien des klassischen Single-Video-Flows). Pro Segment (= Perspektivwechsel-
+Abschnitt) steht darin:
+
+- Zeitraum (global) + gezeigte Perspektive
+- **Ausloeser**: welche gewichteten YOLO-Klassen im Segment auf der
+  gezeigten Perspektive erkannt wurden, inkl. Gewicht und Haeufigkeit
+- **Peak-Score** der gezeigten Perspektive im Segment
+- **Naechstbeste Alternative** am Segment-Start (Perspektive + Score) - macht
+  nachvollziehbar, wie knapp/eindeutig die Entscheidung war
+- **Ausnahmefaelle**: Leerlauf/Anker-Default (kein nennenswerter Score
+  irgendwo), Death-Screen auf der gezeigten Perspektive selbst (trotzdem
+  gezeigt, weiche Abwertung statt hartem Veto), Death-Screen auf einer
+  ANDEREN Perspektive (erklaert, warum dorthin nicht gewechselt wurde),
+  Nichtverfuegbarkeit einer anderen Perspektive
+
+Technisch: `coop_director.explain_segments()` (reine, testbare Funktion)
+baut die strukturierten Daten, `coop_multicam.format_decision_log()` formatiert
+sie zu Text, `export_coop_multicam_fcpxml()` schreibt die Datei.
+
+### 4.3 Weitere Brainstorming-Ideen (nicht priorisiert)
 
 - Killer- vs. Opfer-Perspektive bevorzugen (falls beide denselben Kill
   getrennt triggern)
@@ -216,7 +240,10 @@ Review-Queue, Auto-Train-Threshold).
   Action-Signal pro Perspektive (`build_action_score`, inkl.
   Death-Screen-Zustandsmaschine und Verfuegbarkeitsfenster),
   DP/Viterbi-Director (`run_director`), Segment-Extraktion
-  (`extract_segments`). Reine, voll unit-getestete Algorithmus-Bausteine
+  (`extract_segments`), Entscheidungs-Begruendung pro Segment
+  (`explain_segments` - Ausloeser-Klassen+Gewichte, Score-Vergleich zur
+  naechstbesten Alternative, Ausnahmefaelle Death-Screen/Leerlauf/
+  Nichtverfuegbarkeit, #21). Reine, voll unit-getestete Algorithmus-Bausteine
   ohne Video-/YOLO-Abhaengigkeit.
 - ✅ `app/cutter/coop_multicam.py` - `analyze_coop_match()`: verdrahtet
   obige Bausteine mit `preload_yolo_detections`/`get_video_duration` aus
@@ -236,7 +263,9 @@ Review-Queue, Auto-Train-Threshold).
   OpenTimelineIO-FCPX-Referenzimplementierung, keine `<mc-clip>`-Nutzung
   noetig). `app/cutter/coop_multicam.py` -
   `export_coop_multicam_fcpxml()`: verdrahtet `analyze_coop_match()` direkt
-  mit `build_fcpxml_multicam()` und schreibt die Datei.
+  mit `build_fcpxml_multicam()` und schreibt die Datei - sowie zusaetzlich
+  `format_decision_log()` + `coop_director.explain_segments()`, die
+  `..._decision_log.txt` neben der `.fcpxml` schreiben (#21, siehe 4.2).
 - ✅ `app/webui/` - eigene, **klar vom klassischen Single-Video-Workflow
   getrennte** COOP-Ansicht (Button "🎥 COOP Multicam Cutter" oben rechts
   oeffnet eine komplett separate `<main id="coopView">`, analog zu
@@ -255,7 +284,7 @@ Review-Queue, Auto-Train-Threshold).
     ueber dieselbe SSE-Verbindung `/api/events`).
 
 Tests: `tests/test_coop_sync.py`, `tests/test_coop_director.py`,
-`tests/test_coop_multicam.py`, `tests/test_fcpxml_multicam.py` (52 Tests,
+`tests/test_coop_multicam.py`, `tests/test_fcpxml_multicam.py` (58 Tests,
 alle gemockt - keine echten Videos/YOLO-Modelle noetig). Die neuen
 WebUI-Routen (`/api/coop/save_settings`, `/api/coop/export`) wurden
 zusaetzlich live gegen den echten Flask-Server getestet (inkl. Schreiben/
@@ -267,7 +296,7 @@ Zuruecksetzen von `config/games.json`).
 
 Keine blockierenden offenen Fragen mehr (Drift-Korrektur, Export-Format und
 Coding-Reihenfolge sind in Abschnitt 4 entschieden). Nicht priorisierte
-Erweiterungsideen stehen weiterhin in Abschnitt 4.2 und werden bei Bedarf
+Erweiterungsideen stehen weiterhin in Abschnitt 4.3 und werden bei Bedarf
 spaeter aufgegriffen.
 
 **Bekannte Luecke in der UI (noch nicht umgesetzt):** Die in Entscheidung

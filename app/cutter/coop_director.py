@@ -237,3 +237,129 @@ def extract_segments(bin_times: list, chosen_path: list) -> list:
             seg_start_idx = i
 
     return segments
+
+
+def explain_segments(
+    segments: list,
+    bin_times: list,
+    scores: dict,
+    available: dict,
+    detections_by_video: dict,
+    event_weights: dict,
+    death_screen_class: str | None,
+    death_screen_cooldown_sec: float,
+    anchor_id: str,
+    idle_score_threshold: float = 1e-9,
+) -> list:
+    """Baut fuer jedes Segment eine strukturierte Begruendung, WARUM der
+    Director an dieser Stelle auf diese Perspektive geschnitten hat -
+    Grundlage fuer das Entscheidungs-Log neben dem FCPXML-Export.
+
+    segments: Segmente auf der GLOBALEN Zeitachse (mind. "perspective",
+              "global_start", "global_end" - direkt aus
+              coop_multicam.analyze_coop_match()["segments"] verwendbar).
+    detections_by_video: {perspective_id: {globaler Zeitstempel: {Klassen}}}.
+
+    Gibt pro Segment ein dict zurueck:
+      {
+        "index", "perspective", "global_start", "global_end",
+        "peak_score":            hoechster Action-Score der gezeigten Perspektive im Segment,
+        "is_idle":                kein nennenswerter Score im ganzen Segment,
+        "is_anchor_default":      is_idle UND es ist die Anker-Perspektive,
+        "triggering_classes":     [{"class", "weight", "count"}, ...] - gewichtete
+                                   Klassen, die im Segment auf der gezeigten
+                                   Perspektive erkannt wurden (absteigend nach Gewicht),
+        "runner_up":              {"perspective", "score"} | None - beste verfuegbare
+                                   Alternative am Segment-Start,
+        "death_screen_on_chosen": Death-Screen war WAEHREND dieses Segments auf der
+                                   gezeigten Perspektive aktiv (trotzdem gezeigt,
+                                   weiche Abwertung statt hartem Veto),
+        "unavailable_elsewhere":  [perspective_id, ...] - andere Perspektiven, die
+                                   waehrend dieses Segments (teilweise) nicht
+                                   verfuegbar waren,
+        "death_screen_elsewhere": [perspective_id, ...] - andere Perspektiven mit
+                                   aktivem Death-Screen waehrend dieses Segments,
+      }
+    """
+    perspective_ids = list(scores.keys())
+    explanations = []
+
+    for idx, seg in enumerate(segments):
+        chosen = seg["perspective"]
+        g_start, g_end = seg["global_start"], seg["global_end"]
+
+        start_idx = bisect.bisect_left(bin_times, g_start)
+        end_idx = max(bisect.bisect_left(bin_times, g_end), start_idx + 1)
+
+        chosen_scores = scores[chosen][start_idx:end_idx]
+        peak_score = max(chosen_scores) if chosen_scores else 0.0
+        is_idle = peak_score <= idle_score_threshold
+        is_anchor_default = is_idle and chosen == anchor_id
+
+        # Ausloesende Klassen: alle gewichteten (!= Death-Screen-Klasse, Gewicht != 0)
+        # Erkennungen auf der gezeigten Perspektive innerhalb des Segment-Zeitraums.
+        class_counts = {}
+        for t, classes in detections_by_video.get(chosen, {}).items():
+            if not (g_start <= t < g_end):
+                continue
+            for c in classes:
+                if c == death_screen_class:
+                    continue
+                weight = event_weights.get(c, 0.0)
+                if not weight:
+                    continue
+                entry = class_counts.setdefault(c, {"class": c, "weight": weight, "count": 0})
+                entry["count"] += 1
+        triggering_classes = sorted(class_counts.values(), key=lambda e: (-abs(e["weight"]), -e["count"]))
+
+        # Death-Screen waehrend des eigenen Segments: weiche Abwertung, aber trotzdem
+        # gezeigt (keine bessere Alternative) - inkl. Cooldown-Nachlauf (Entscheidung #12).
+        death_screen_on_chosen = False
+        if death_screen_class:
+            for t, classes in detections_by_video.get(chosen, {}).items():
+                if death_screen_class in classes and (g_start - death_screen_cooldown_sec) <= t < g_end:
+                    death_screen_on_chosen = True
+                    break
+
+        # Beste verfuegbare Alternative am Segment-Start (fuer den Score-Vergleich im Log).
+        runner_up = None
+        best_score = None
+        for p in perspective_ids:
+            if p == chosen:
+                continue
+            if start_idx >= len(available.get(p, [])) or not available[p][start_idx]:
+                continue
+            s = scores[p][start_idx]
+            if best_score is None or s > best_score:
+                best_score, runner_up = s, p
+        runner_up_info = {"perspective": runner_up, "score": best_score} if runner_up is not None else None
+
+        unavailable_elsewhere = []
+        death_screen_elsewhere = []
+        for p in perspective_ids:
+            if p == chosen:
+                continue
+            if not all(available.get(p, [])[start_idx:end_idx]):
+                unavailable_elsewhere.append(p)
+            if death_screen_class:
+                for t, classes in detections_by_video.get(p, {}).items():
+                    if death_screen_class in classes and (g_start - death_screen_cooldown_sec) <= t < g_end:
+                        death_screen_elsewhere.append(p)
+                        break
+
+        explanations.append({
+            "index": idx,
+            "perspective": chosen,
+            "global_start": g_start,
+            "global_end": g_end,
+            "peak_score": peak_score,
+            "is_idle": is_idle,
+            "is_anchor_default": is_anchor_default,
+            "triggering_classes": triggering_classes,
+            "runner_up": runner_up_info,
+            "death_screen_on_chosen": death_screen_on_chosen,
+            "unavailable_elsewhere": unavailable_elsewhere,
+            "death_screen_elsewhere": death_screen_elsewhere,
+        })
+
+    return explanations

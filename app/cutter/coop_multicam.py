@@ -40,6 +40,7 @@ from config.games import GAMES
 from app.cutter.coop_director import (
     PerspectiveTimeline,
     build_action_score,
+    explain_segments,
     extract_segments,
     generate_bin_times,
     run_director,
@@ -52,6 +53,7 @@ from app.cutter.coop_sync import (
 )
 from app.cutter.highlight_cutter_pointbased import (
     Config,
+    fmt_time,
     get_video_duration,
     get_video_fps,
     get_video_resolution,
@@ -96,6 +98,9 @@ def analyze_coop_match(
         "offsets": {video_path: offset_sec},        # global_time = local_time - offset
         "durations": {video_path: duration_sec},    # Videolaenge pro Perspektive
         "bin_times": [float, ...],                  # globale Zeitachse
+        "scores": {video_path: [float, ...]},       # gewichtetes Action-Signal pro Bin
+        "available": {video_path: [bool, ...]},     # Verfuegbarkeitsfenster pro Bin
+        "detections": {video_path: {float: {str}}}, # YOLO-Erkennungen, auf GLOBALE Zeit umgerechnet
         "chosen_path": [video_path, ...],            # eine Perspektive pro Bin
         "segments": [                                # fertige Clip-Liste
           {"perspective": video_path, "global_start": .., "global_end": ..,
@@ -148,6 +153,7 @@ def analyze_coop_match(
 
     scores = {}
     available = {}
+    global_detections_by_video = {}
     for spec in perspectives:
         video_path = spec.video_path
         offset = offsets[video_path]
@@ -155,6 +161,7 @@ def analyze_coop_match(
             to_global_time(t, offset): classes
             for t, classes in detections_by_video[video_path].items()
         }
+        global_detections_by_video[video_path] = global_detections
         timeline = PerspectiveTimeline(
             video_path=video_path,
             detections=global_detections,
@@ -202,9 +209,91 @@ def analyze_coop_match(
         "offsets": offsets,
         "durations": durations_by_video,
         "bin_times": bin_times,
+        "scores": scores,
+        "available": available,
+        "detections": global_detections_by_video,
         "chosen_path": chosen_path,
         "segments": segments,
     }
+
+
+def format_decision_log(analysis: dict, game, anchor_video: str, death_screen_cooldown_sec: float,
+                         labels: dict | None = None) -> str:
+    """Baut das lesbare Entscheidungs-Log (Text), das neben der FCPXML
+    gespeichert wird: pro Segment Zeitraum, gezeigte Perspektive, ausloesende
+    YOLO-Klassen+Gewichte, Score-Vergleich zur naechstbesten Alternative und
+    Ausnahmefaelle (Leerlauf/Anker-Default, Death-Screen, Nichtverfuegbarkeit).
+
+    analysis: Rueckgabe von analyze_coop_match() (braucht "segments",
+              "bin_times", "scores", "available", "detections").
+    game:     config.games.Game des verwendeten Spiels (liefert
+              coop_event_weights/coop_death_screen_class).
+    death_screen_cooldown_sec: wie lange die Death-Screen-Sperre nach der
+              letzten Erkennung nachwirkt (cfg.coop_death_screen_cooldown_sec,
+              dieselbe Zahl wie beim Scoring - siehe Entscheidung #12).
+    labels:   optionale {video_path: Anzeigename}, sonst Dateiname.
+    """
+    labels = labels or {}
+
+    def name(video_path: str) -> str:
+        return labels.get(video_path) or Path(video_path).stem
+
+    explanations = explain_segments(
+        analysis["segments"], analysis["bin_times"], analysis["scores"], analysis["available"],
+        analysis["detections"], game.coop_event_weights, game.coop_death_screen_class,
+        death_screen_cooldown_sec=death_screen_cooldown_sec,
+        anchor_id=anchor_video,
+    )
+
+    lines = [
+        "COOP-Multicam-Director - Entscheidungs-Log",
+        "=" * 78,
+        "Erklaert pro Segment, warum der Director zu diesem Zeitpunkt auf diese",
+        "Perspektive geschnitten hat (ausloesende YOLO-Klassen, Score-Vergleich zur",
+        "naechstbesten Alternative, Ausnahmefaelle wie Leerlauf/Death-Screen).",
+        "",
+    ]
+
+    for e in explanations:
+        duration = e["global_end"] - e["global_start"]
+        start_str = fmt_time(e["global_start"]).split(" ")[0]
+        end_str = fmt_time(e["global_end"]).split(" ")[0]
+        lines.append(
+            f"Segment #{e['index'] + 1:03d}  |  {start_str} -> {end_str}  ({duration:.1f}s)  "
+            f"-> {name(e['perspective'])}"
+        )
+
+        if e["triggering_classes"]:
+            cls_str = ", ".join(
+                f"{c['class']} (Gewicht {c['weight']:g}, {c['count']}x)" for c in e["triggering_classes"]
+            )
+            lines.append(f"    - Ausloeser: {cls_str}")
+        else:
+            lines.append("    - Ausloeser: keine gewichteten Events erkannt")
+
+        lines.append(f"    - Peak-Score dieser Perspektive im Segment: {e['peak_score']:.1f}")
+        if e["runner_up"] is not None:
+            lines.append(
+                f"    - Naechstbeste Alternative am Segment-Start: {name(e['runner_up']['perspective'])} "
+                f"(Score {e['runner_up']['score']:.1f})"
+            )
+        else:
+            lines.append("    - Keine Alternative am Segment-Start verfuegbar")
+
+        if e["is_anchor_default"]:
+            lines.append("    - AUSNAHME: Leerlauf - Anker-Default (keine nennenswerte Aktion auf irgendeiner Perspektive)")
+        elif e["is_idle"]:
+            lines.append("    - AUSNAHME: Leerlauf (kein nennenswerter Score - Perspektive beibehalten statt unnoetig zu wechseln)")
+        if e["death_screen_on_chosen"]:
+            lines.append("    - AUSNAHME: trotz Death-Screen-Abwertung gezeigt (keine bessere Alternative verfuegbar)")
+        for p in e["death_screen_elsewhere"]:
+            lines.append(f"    - AUSNAHME: {name(p)} war in diesem Zeitraum durch Death-Screen abgewertet/gesperrt")
+        for p in e["unavailable_elsewhere"]:
+            lines.append(f"    - Hinweis: {name(p)} war in diesem Zeitraum (teilweise) nicht verfuegbar")
+
+        lines.append("")
+
+    return "\n".join(lines)
 
 
 def export_coop_multicam_fcpxml(
@@ -259,12 +348,22 @@ def export_coop_multicam_fcpxml(
     with open(output_path, "w", encoding="utf-8") as f:
         f.write(xml_text)
 
+    decision_log_path = output_path.rsplit(".", 1)[0] + "_decision_log.txt"
+    game = GAMES[game_name]
+    decision_log_text = format_decision_log(
+        analysis, game, anchor_video, cfg.coop_death_screen_cooldown_sec, labels=labels,
+    )
+    with open(decision_log_path, "w", encoding="utf-8") as f:
+        f.write(decision_log_text)
+
     print(f"[COOP-FCPXML] Multicam-Timeline gespeichert: {output_path} "
           f"({len(perspectives)} Perspektiven-Spuren + 1 Auto-Schnitt-Spur, "
           f"{len(analysis['segments'])} Director-Segmente).")
+    print(f"[COOP-FCPXML] Entscheidungs-Log gespeichert: {decision_log_path}")
 
     return {
         "output_path": output_path,
+        "decision_log_path": decision_log_path,
         "offsets": analysis["offsets"],
         "durations": analysis["durations"],
         "segments": analysis["segments"],

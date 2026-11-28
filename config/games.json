@@ -53,7 +53,19 @@
         "Steal Finished",
         "Revive"
       ],
-      "adaptive_thresholds": true
+      "adaptive_thresholds": true,
+      "coop_sync_class": null,
+      "coop_death_screen_class": null,
+      "coop_event_weights": {
+        "Kill": 9.0,
+        "Assist": 3.0,
+        "Hitmarker": 1.0,
+        "Cashout Started": 8.0,
+        "Revive Progress": 1.0,
+        "Stealing": 10.0,
+        "Steal Finished": 10.0,
+        "Revive": 3.0
+      }
     }
   }
 }

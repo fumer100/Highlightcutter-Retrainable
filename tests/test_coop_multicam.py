@@ -201,6 +201,40 @@ class ExportCoopMulticamFcpxmlTest(unittest.TestCase):
         clip_names = {clip.get("name") for clip in root.iter("asset-clip") if clip.get("lane") in ("1", "2")}
         self.assertEqual(clip_names, {"Spieler 1", "Spieler 2"})
 
+        # Entscheidungs-Log liegt als Sidecar-Datei neben der FCPXML.
+        decision_log_path = Path(result["decision_log_path"])
+        self.assertEqual(decision_log_path, Path(output_path).with_name("match_decision_log.txt"))
+        self.assertTrue(decision_log_path.is_file())
+        log_text = decision_log_path.read_text(encoding="utf-8")
+        self.assertIn("Entscheidungs-Log", log_text)
+        self.assertIn("Spieler 1", log_text)
+        self.assertIn("Spieler 2", log_text)
+        self.assertIn("Kill (Gewicht 100", log_text)  # Ausloeser des Kill-Events auf p2
+
+    def test_decision_log_explains_death_screen_and_idle_exceptions(self):
+        _register_game("CoopFcpxmlExportDeathScreen", coop_death_screen_class="Death Screen",
+                        coop_event_weights={"Kill": 100.0})
+        fake_detections = {
+            "anchor.mp4": {0.0: {"Round Start"}},
+            "p2.mp4": {2.0: {"Round Start"}, 7.0: {"Kill"}, 15.0: {"Death Screen"}, 16.0: {"Death Screen"}},
+        }
+        fake_durations = {"anchor.mp4": 25.0, "p2.mp4": 23.0}
+        with patch.object(cm, "preload_yolo_detections",
+                          lambda video_path, cfg, progress_callback=None, cancel_event=None:
+                          fake_detections[video_path]), \
+             patch.object(cm, "get_video_duration", lambda video_path: fake_durations[video_path]):
+            perspectives = [PerspectiveSyncSpec(video_path="anchor.mp4"), PerspectiveSyncSpec(video_path="p2.mp4")]
+            cfg = Config(coop_bin_size_sec=1.0, coop_switch_penalty=1.0, coop_anchor_idle_bonus=0.01)
+            output_path = str(Path(self._tmpdir.name) / "match2.fcpxml")
+            result = cm.export_coop_multicam_fcpxml(
+                perspectives, cfg, "CoopFcpxmlExportDeathScreen", output_path,
+                labels={"anchor.mp4": "Spieler 1", "p2.mp4": "Spieler 2"},
+            )
+
+        log_text = Path(result["decision_log_path"]).read_text(encoding="utf-8")
+        self.assertIn("AUSNAHME: Leerlauf - Anker-Default", log_text)
+        self.assertIn("Spieler 2 war in diesem Zeitraum durch Death-Screen abgewertet/gesperrt", log_text)
+
 
 if __name__ == "__main__":
     unittest.main()

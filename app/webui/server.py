@@ -898,7 +898,7 @@ class Core:
             self._push("done", {
                 "message": (
                     f"{result['segment_count']} Director-Segmente, {len(perspectives)} Perspektiven-Spuren. "
-                    f"Datei: {output_path}"
+                    f"Datei: {output_path}\nEntscheidungs-Log: {result['decision_log_path']}"
                 ),
             })
         except Exception as e:

@@ -16,6 +16,7 @@
     },
     "The Finals": {
       "audio_pre_buffer_sec": 0.75,
+      "yolo_confidence": 0.75,
       "yolo_batch_size": 32
     }
   }

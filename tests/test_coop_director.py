@@ -3,6 +3,7 @@ import unittest
 from app.cutter.coop_director import (
     PerspectiveTimeline,
     build_action_score,
+    explain_segments,
     extract_segments,
     generate_bin_times,
     run_director,
@@ -165,6 +166,108 @@ class ExtractSegmentsTest(unittest.TestCase):
 
     def test_empty_path_returns_empty_list(self):
         self.assertEqual(extract_segments([], []), [])
+
+
+class ExplainSegmentsTest(unittest.TestCase):
+    """Deckt das Entscheidungs-Log ab (YOLO-Klasse+Score und Ausnahmefaelle
+    Death-Screen/Leerlauf), das neben der FCPXML geschrieben wird."""
+
+    def setUp(self):
+        self.weights = {"Kill": 100.0, "Hitmarker": 20.0}
+        self.bins = generate_bin_times(0.0, 20.0, bin_size_sec=1.0)
+
+    def _scores_and_availability(self, anchor_detections, p2_detections):
+        anchor_tl = PerspectiveTimeline("anchor.mp4", detections=anchor_detections,
+                                         availability_start=0.0, availability_end=20.0)
+        p2_tl = PerspectiveTimeline("p2.mp4", detections=p2_detections,
+                                     availability_start=0.0, availability_end=20.0)
+        scores, available = {}, {}
+        scores["anchor.mp4"], available["anchor.mp4"] = build_action_score(
+            anchor_tl, self.weights, "Death Screen", self.bins, death_screen_cooldown_sec=3.0)
+        scores["p2.mp4"], available["p2.mp4"] = build_action_score(
+            p2_tl, self.weights, "Death Screen", self.bins, death_screen_cooldown_sec=3.0)
+        detections = {"anchor.mp4": anchor_detections, "p2.mp4": p2_detections}
+        return scores, available, detections
+
+    def test_triggering_classes_report_weight_and_count(self):
+        scores, available, detections = self._scores_and_availability(
+            anchor_detections={}, p2_detections={5.0: {"Kill"}, 5.5: {"Kill"}, 6.0: {"Hitmarker"}})
+        segments = [{"perspective": "p2.mp4", "global_start": 0.0, "global_end": 10.0}]
+
+        explanations = explain_segments(segments, self.bins, scores, available, detections,
+                                         self.weights, "Death Screen", death_screen_cooldown_sec=3.0,
+                                         anchor_id="anchor.mp4")
+
+        triggers = {c["class"]: c for c in explanations[0]["triggering_classes"]}
+        self.assertEqual(triggers["Kill"]["count"], 2)
+        self.assertEqual(triggers["Kill"]["weight"], 100.0)
+        self.assertEqual(triggers["Hitmarker"]["count"], 1)
+        # Hoechstes Gewicht zuerst.
+        self.assertEqual(explanations[0]["triggering_classes"][0]["class"], "Kill")
+
+    def test_death_screen_elsewhere_and_anchor_default_flagged(self):
+        # p2 hat einen fruehen Kill, wird danach aber per Death-Screen gesperrt -
+        # der Anker uebernimmt per Idle-Default, das Log muss beides erklaeren.
+        scores, available, detections = self._scores_and_availability(
+            anchor_detections={},
+            p2_detections={5.0: {"Kill"}, 12.0: {"Death Screen"}, 13.0: {"Death Screen"}},
+        )
+        path = run_director(["anchor.mp4", "p2.mp4"], scores, available,
+                             switch_penalty=1.0, anchor_id="anchor.mp4", anchor_idle_bonus=0.01)
+        raw_segments = extract_segments(self.bins, path)
+        segments = [{"perspective": s["perspective"], "global_start": s["start"], "global_end": s["end"]}
+                    for s in raw_segments]
+
+        explanations = explain_segments(segments, self.bins, scores, available, detections,
+                                         self.weights, "Death Screen", death_screen_cooldown_sec=3.0,
+                                         anchor_id="anchor.mp4")
+
+        anchor_segment = next(e for e in explanations if e["perspective"] == "anchor.mp4")
+        self.assertTrue(anchor_segment["is_idle"])
+        self.assertTrue(anchor_segment["is_anchor_default"])
+        self.assertIn("p2.mp4", anchor_segment["death_screen_elsewhere"])
+
+    def test_death_screen_on_chosen_when_shown_despite_penalty(self):
+        # Beide Perspektiven sind durch Death-Screen gesperrt - der Director MUSS
+        # trotzdem eine zeigen (weiche Abwertung, kein hartes Veto, Entscheidung #11).
+        scores, available, detections = self._scores_and_availability(
+            anchor_detections={5.0: {"Death Screen"}},
+            p2_detections={5.0: {"Death Screen"}},
+        )
+        segments = [{"perspective": "anchor.mp4", "global_start": 4.0, "global_end": 8.0}]
+        explanations = explain_segments(segments, self.bins, scores, available, detections,
+                                         self.weights, "Death Screen", death_screen_cooldown_sec=3.0,
+                                         anchor_id="anchor.mp4")
+        self.assertTrue(explanations[0]["death_screen_on_chosen"])
+
+    def test_runner_up_reports_best_available_alternative_score(self):
+        scores, available, detections = self._scores_and_availability(
+            anchor_detections={5.0: {"Hitmarker"}}, p2_detections={5.0: {"Kill"}})
+        segments = [{"perspective": "p2.mp4", "global_start": 4.0, "global_end": 7.0}]
+        explanations = explain_segments(segments, self.bins, scores, available, detections,
+                                         self.weights, "Death Screen", death_screen_cooldown_sec=3.0,
+                                         anchor_id="anchor.mp4")
+        self.assertEqual(explanations[0]["runner_up"]["perspective"], "anchor.mp4")
+        self.assertEqual(explanations[0]["runner_up"]["score"], 20.0)
+
+    def test_unavailable_elsewhere_flagged_when_perspective_not_fully_available(self):
+        anchor_tl = PerspectiveTimeline("anchor.mp4", detections={},
+                                         availability_start=0.0, availability_end=20.0)
+        # p2 ist erst ab global t=10 verfuegbar (z.B. spaeter aufgezeichnet).
+        p2_tl = PerspectiveTimeline("p2.mp4", detections={},
+                                     availability_start=10.0, availability_end=20.0)
+        scores, available = {}, {}
+        scores["anchor.mp4"], available["anchor.mp4"] = build_action_score(
+            anchor_tl, self.weights, "Death Screen", self.bins)
+        scores["p2.mp4"], available["p2.mp4"] = build_action_score(
+            p2_tl, self.weights, "Death Screen", self.bins)
+        detections = {"anchor.mp4": {}, "p2.mp4": {}}
+
+        segments = [{"perspective": "anchor.mp4", "global_start": 0.0, "global_end": 15.0}]
+        explanations = explain_segments(segments, self.bins, scores, available, detections,
+                                         self.weights, "Death Screen", death_screen_cooldown_sec=3.0,
+                                         anchor_id="anchor.mp4")
+        self.assertIn("p2.mp4", explanations[0]["unavailable_elsewhere"])
 
 
 if __name__ == "__main__":
