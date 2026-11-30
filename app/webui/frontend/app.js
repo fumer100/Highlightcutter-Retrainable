@@ -14,7 +14,8 @@ const state = {
   reviewBoxes: [],
   selectedBox: null,
   selectedClass: 0,
-  coop: { perspectives: [], syncClass: "", deathScreenClass: "", weights: {} },
+  coop: { perspectives: [], syncClass: "", deathScreenClass: "", weights: {},
+          highEventThreshold: null, highEventThresholdGame: null },
 };
 
 const PALETTE = ["#e74c3c", "#3498db", "#2ecc71", "#f39c12", "#9b59b6", "#1abc9c", "#e67e22", "#34495e"];
@@ -1752,7 +1753,22 @@ async function loadCoopSettings() {
   state.coop.syncClass = info.coopSyncClass || "";
   state.coop.deathScreenClass = info.coopDeathScreenClass || "";
   state.coop.weights = info.coopEventWeights || {};
+  // Regler "hoch bewertet ab Gewicht X" (R2/R5): beim Spielwechsel auf den
+  // Config-Standard zuruecksetzen, sonst den zuletzt eingestellten Wert behalten.
+  if (state.coop.highEventThresholdGame !== state.currentGame) {
+    state.coop.highEventThreshold = info.coopHighEventThresholdDefault ?? 7;
+    state.coop.highEventThresholdGame = state.currentGame;
+  }
   renderCoopSettings();
+}
+
+function renderCoopHighEventThreshold() {
+  const slider = document.getElementById("coopHighEventThreshold");
+  const weights = Object.values(state.coop.weights || {}).filter((w) => typeof w === "number");
+  const value = state.coop.highEventThreshold ?? 7;
+  slider.max = String(Math.max(10, Math.ceil(Math.max(value, ...weights, 0))));
+  slider.value = String(value);
+  document.getElementById("coopHighEventThresholdValue").textContent = String(value);
 }
 
 function renderCoopSettings() {
@@ -1768,6 +1784,7 @@ function renderCoopSettings() {
     `<option value="${coopEsc(c)}" ${c === state.coop.deathScreenClass ? "selected" : ""}>${coopEsc(c)}</option>`).join("");
 
   renderCoopWeightsTable();
+  renderCoopHighEventThreshold();
 }
 
 function renderCoopWeightsTable() {
@@ -1917,6 +1934,11 @@ function bindCoopEvents() {
     }
   });
 
+  document.getElementById("coopHighEventThreshold").addEventListener("input", (e) => {
+    state.coop.highEventThreshold = parseFloat(e.target.value);
+    document.getElementById("coopHighEventThresholdValue").textContent = e.target.value;
+  });
+
   document.getElementById("coopExportBtn").addEventListener("click", async () => {
     const perspectives = state.coop.perspectives;
     if (perspectives.length < 2) {
@@ -1934,6 +1956,7 @@ function bindCoopEvents() {
       perspectives: perspectives.map((p) => ({ path: p.path, syncMode: p.syncMode, manualValue: p.manualValue })),
       outputName: document.getElementById("coopOutputName").value.trim(),
       debugSegmentTitles: document.getElementById("coopDebugSegmentTitles").checked,
+      highEventThreshold: parseFloat(document.getElementById("coopHighEventThreshold").value),
     });
     if (!res.ok) { setBusy(false); showToast(res.error, "error"); }
     else showToast("COOP-Export gestartet.", "success");

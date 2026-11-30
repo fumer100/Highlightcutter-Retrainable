@@ -185,12 +185,25 @@ class Config:
 
     # --- COOP-Multicam-Cutter (mehrere Perspektiven -> ein Schnitt, siehe app/cutter/coop_*.py) ---
     coop_bin_size_sec: float = 0.25  # Diskretisierung der globalen Zeitachse fuer das Action-Signal/den Director
-    coop_smoothing_window_sec: float = 2.0  # Breite des gleitenden Summen-Fensters pro Bin
     coop_sync_group_gap_sec: float = 1.0  # Clustering-Gap, um Einzelframe-Fehltrigger der Sync-Klasse zu ignorieren
     coop_death_screen_cooldown_sec: float = 3.0  # Perspektive bleibt gesperrt bis X Sek. nach letzter Death-Screen-Erkennung
     coop_death_screen_penalty: float = 1000.0  # weiche, sehr negative Gewichtung waehrend Death-Screen (kein hartes Veto)
-    coop_anchor_idle_bonus: float = 0.01  # kleiner Bonus auf den Anker-Score pro Bin (Flaute-Verhalten statt Gleichstand-Sprung)
-    coop_switch_penalty: float = 5.0  # "Regie-Stil"-Regler der DP: hoeher = ruhigerer Schnitt, weniger Perspektivwechsel
+    # Director-Regelwerk v2 (R1-R7, siehe app/cutter/coop_director.py + Roadmap #26-#32):
+    coop_event_merge_gap_sec: float = 0.5  # R1: Erkennungen derselben Klasse mit <= X s Luecke = EIN Ereignis
+    coop_high_event_threshold: float = 7.0  # R2/R5: ab diesem Gewicht "hoch bewertet" (Vorlauf + Pflicht-Ereignis); WebUI-Regler pro Lauf
+    coop_high_event_pre_roll_sec: float = 2.0  # R2: Vorlauf vor hoch bewerteten Ereignissen
+    coop_event_post_roll_sec: float = 2.0  # R2: Nachlauf nach jedem Ereignis
+    coop_switch_penalty: float = 10.0  # R3: Kosten eines Wechsels in Punkt-Sekunden (Kill 9 x 4s = 36 lohnt, Hitmarker 1 x 2s = 2 nicht)
+    coop_min_shot_sec: float = 4.0  # R4: Mindestdauer; vorher nur Wechsel, wenn Wert(neu) >= Startwert der laufenden Einstellung
+    # ENTSCHEIDUNG-R5b (VORLAEUFIG, noch ausprobieren): "all" = jedes hoch bewertete Ereignis ist Pflicht,
+    # "chains" = nur Ketten ueber >= 2 Perspektiven mit <= coop_chain_gap_sec Abstand.
+    coop_must_show_mode: str = "all"
+    coop_chain_gap_sec: float = 5.0  # R5 (nur Modus "chains"): max. Abstand innerhalb einer Kette
+    coop_must_show_pre_sec: float = 2.0  # R5: Pflicht-Bereich beginnt X s vor dem Ereignis
+    coop_must_show_post_sec: float = 1.0  # R5: Pflicht-Bereich endet X s nach dem Ereignis
+    coop_must_show_conflict_gap_sec: float = 1.5  # R5: darunter (versch. Perspektiven) ist nur das hoeher gewichtete Pflicht
+    coop_idle_return_sec: float = 8.0  # R6: ab dieser Flaute-Dauer zurueck zum Anker
+    coop_idle_grace_sec: float = 2.0  # R6: ... nach dieser Wartezeit ab Flaute-Beginn
     # sync_mode="audio_correlation": Sync-Offset per Kreuzkorrelation der Lautstaerke-Huellkurve
     # (RMS), ohne trainierte YOLO-Klasse - z.B. wenn alle Spieler kurz vor dem Match etwas sagen.
     coop_audio_calibration_window_sec: float = 45.0  # wie viele Sekunden vom Anfang jeder Aufnahme geladen werden

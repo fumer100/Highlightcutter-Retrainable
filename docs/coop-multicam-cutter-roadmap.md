@@ -15,6 +15,12 @@ wuerde.
 Sync-Marker-/Death-Screen-Klassennamen pro Spiel werden spaeter nachgereicht,
 der Code arbeitet aber bereits generisch damit.
 
+**Director-Regelwerk v2** (Runde 4, Entscheidungen #26-#32, siehe Abschnitt
+4.6): Reaktion auf Zuschauer-Feedback "wechselt teilweise zu schnell zwischen
+den Perspektiven". Ersetzt das Gleitfenster-Signal (3.3) und den
+Anker-Idle-Bonus (3.2). Die Pflicht-Ereignis-Regel R5 ist **VORLAEUFIG**
+(Entscheidung #30) und muss noch ausprobiert werden.
+
 ---
 
 ## 1. Problemzerlegung
@@ -60,6 +66,13 @@ Das Gesamtproblem zerfaellt in vier Teilprobleme:
 Dieser Abschnitt haelt fest, WIE die Entscheidungen #9-17 oben konkret
 zusammenspielen (Begruendung/Mechanik, kein Code).
 
+> **Hinweis (Runde 4):** Teile dieses Abschnitts sind durch das
+> Director-Regelwerk v2 (Abschnitt 4.6) ueberholt: das Gleitfenster-Signal
+> aus 3.3 (ersetzt durch R1/R2), der Anker-Idle-Bonus aus 3.2 (ersetzt durch
+> R6) und die Zielfunktion aus 3.1 (jetzt in Punkt-Sekunden, mit
+> Mindestdauer R4 und erzwungenen Bins R5/R6). Der Text bleibt als
+> Entscheidungshistorie stehen; ueberholte Stellen sind markiert.
+
 ### 3.1 Grundprinzip (DP/Viterbi)
 
 Globale Optimierung ueber die gesamte Matchdauer, maximiert:
@@ -89,6 +102,8 @@ arbeiten, wofuer `switch_penalty` da ist. Deshalb zwei getrennte Mechanismen:
    Determinismus-/Reproduzierbarkeits-Thema): hier greift die Regel "nimm
    die Anker-Perspektive" als Tie-Breaker im `argmax`.
 
+**⚠️ UEBERHOLT durch R6 (Entscheidung #31) - `anchor_idle_bonus` existiert
+nicht mehr.** Historie:
 **Bei der Implementierung bestaetigte Besonderheit (wichtig fuers Tuning):**
 Weil die DP global optimiert, kann sie waehrend einer Flaute UNMITTELBAR VOR
 einem Action-Burst auf einer anderen Perspektive rueckwirkend "bei der
@@ -113,6 +128,11 @@ Zusaetzlich weiterhin noetig (aus der Anker-Entscheidung #4):
   keine Aufnahme hat (zu frueh geendet / zu spaet gestartet).
 
 ### 3.3 Event-Ranking -> Action-Signal
+
+**⚠️ Das Gleitfenster-Aufsummieren ist UEBERHOLT durch R1/R2 (Entscheidung
+#26/#27)** - es zaehlte jedes YOLO-Einzelbild, wodurch der Wert von fps,
+Abtastrate und Anzeigedauer eines HUD-Symbols abhing. Die Tabelle
+`Klasse -> Gewicht` und die Maximum-Regel (#17) gelten weiterhin.
 
 Pro Spiel gibt es eine Tabelle `Klasse -> numerisches Gewicht` (direkte
 Zahlen, siehe #13/#14), gepflegt im Spiel-Profil. Das kontinuierliche
@@ -335,6 +355,51 @@ debug_segment_texts)`, verdrahtet ueber `Config.coop_debug_segment_titles`,
 - Globales LLM-Nachscoring ueber die fertige Multicam-Timeline (nicht nur
   pro Clip)
 
+### 4.6 Director-Regelwerk v2 (Runde 4, Zuschauer-Feedback "zu schnelle Wechsel")
+
+**Ursache des Feedbacks:** Das alte Signal summierte jedes YOLO-Einzelbild
+in einem ±1s-Fenster (12 Abtastungen/s bei 60 fps). Ein einzelner Hitmarker
+brachte so ~24 Punkte, ein Hin- und Rueckwechsel kostete nur 2 x 5 = 10 -
+schon ein Hitmarker auf einer anderen Perspektive loeste Wechsel aus. Eine
+Mindestdauer pro Einstellung gab es nicht.
+
+| # | Entscheidung | Status |
+|---|---|---|
+| 26 | **R1 - Ereignisse statt Einzelbilder:** Erkennungen derselben Klasse mit <= 0.5s Luecke = EIN Ereignis (Zeitpunkt = erste Erkennung). Klassen, die innerhalb von 0.5s starten = EIN Moment mit dem hoechsten Gewicht (#17). Folge: Dauerfeuer mit durchgehenden Hitmarkern zaehlt als ein Hitmarker; zwei Kills mit durchgehend sichtbarem Symbol sieht YOLO als einen | ✅ entschieden |
+| 27 | **R2 - Wertverlauf:** ein Moment mit Gewicht w zaehlt konstant w in [Zeitpunkt - Vorlauf, Zeitpunkt + Nachlauf]. Vorlauf **2s nur fuer hoch bewertete Momente (w >= 7)**, sonst 0s; Nachlauf 2s fuer alle. Ueberlappende Momente derselben Perspektive werden addiert | ✅ entschieden |
+| 28 | **R3 - Wechselkosten in Punkt-Sekunden** (Wert x Dauer), Standard **10**: ein Kill (9 x 4s = 36) lohnt einen Wechsel, ein Hitmarker (1 x 2s = 2) nicht | ✅ entschieden |
+| 29 | **R4 - Mindestdauer 4s:** in den ersten 4s einer Einstellung ist ein Wechsel zu q nur erlaubt, wenn **Wert(q) im aktuellen Moment >= Startwert der laufenden Einstellung** (Wert der aktuellen Perspektive im ersten Zeitschritt der Einstellung - z.B. 9 bei einem Kill inkl. Vorlauf). Die Startwert-Variante wurde bewusst statt "aktueller Wert der aktuellen Perspektive" gewaehlt | ✅ entschieden |
+| 30 | **R5 - Pflicht-Ereignisse:** **jedes** hoch bewertete Ereignis (w >= Schwelle) MUSS in [Zeitpunkt - 2s, Zeitpunkt + 1s] gezeigt werden (Option b), hat Vorrang vor R4/R6. Konflikte: Bereiche verschiedener Perspektiven werden bei max(spaeter - 2s, frueher + 1s) geteilt; bei < 1.5s Abstand ist nur das hoeher gewichtete Pflicht (Gleichstand: das fruehere). **Die Schwelle (Standard 7) ist im COOP-Export-Panel per Regler pro Lauf verschiebbar** | ⚠️ **VORLAEUFIG** - muss ausprobiert/ueberdacht werden |
+| 31 | **R6 - Rueckkehr zum Anker:** Flaute (alle verfuegbaren Perspektiven Wert <= 0) von >= 8s -> nach 2s fest auf den Anker (Anker-Einstellung damit >= 6s). Vor der ersten Action sofort Anker. Ersetzt den wirkungslosen `anchor_idle_bonus` (3.2) | ✅ entschieden |
+| 32 | **R7 - Kennzahlen** pro Export im Entscheidungs-Log und im Live-Log: Wechsel/Minute, mittlere/Median/kuerzeste Einstellungsdauer, Anteil unter 4s, Anzahl vorzeitiger Wechsel (R4), Pflicht-Ereignisse (R5), Anker-Rueckkehren (R6) | ✅ entschieden |
+
+**Vorrang bei Konflikten:** Verfuegbarkeit (hart) > R5 > R6 > R4 > Optimierung (Wert minus Wechselkosten).
+
+**Zusammenspiel R4 + R5 (geprueft):** Mit der Startwert-Variante von R4
+wuerde ein Kill (9) direkt nach einem hoeher gewichteten Ereignis (z.B.
+Steal Finished, 10) auf einer anderen Perspektive blockiert. R5 hebt das auf
+- R5 ist mit dieser R4-Variante also Pflicht, nicht nur Ergaenzung.
+Beispiel "A, B, C toeten im 3s-Abstand (0s/3s/6s)": A [-2s, 1s), B [1s, 4s),
+C [4s, 7s) - jeder Kill ist mit 1s danach zu sehen (Test
+`test_three_kills_three_seconds_apart_are_all_shown`).
+
+**ENTSCHEIDUNG-R5b (VORLAEUFIG) - so wird sie schnell geaendert:** Im Code ist
+jede betroffene Stelle mit `ENTSCHEIDUNG-R5b` markiert (Suche danach).
+Umschalten zwischen Option (b) "jedes hoch bewertete Ereignis" und Option (a)
+"nur Ketten ueber >= 2 Perspektiven mit <= 5s Abstand" ueber
+`Config.coop_must_show_mode = "all" | "chains"` (beide Varianten sind
+implementiert und getestet). Die Schwelle laesst sich ohne Code-Aenderung per
+Regler im Export-Panel ausprobieren (`Config.coop_high_event_threshold` ist
+der Startwert).
+
+Technisch: `app/cutter/coop_director.py` - `extract_class_events()`/
+`extract_moments()` (R1), `build_action_score()` (R2), `find_must_show()`
+(R5), `find_anchor_return()` (R6), `run_director()` (DP mit Zustand
+"Perspektive + Dauer der laufenden Einstellung" fuer R4, erzwungene Bins fuer
+R5/R6, R3), `compute_cut_metrics()` (R7); `explain_segments()` liefert pro
+Segment den Wechselgrund. Parameter in `Config.coop_*` (siehe
+`highlight_cutter_pointbased.py`).
+
 ---
 
 ## 5. Wichtiger Hinweis / Voraussetzung
@@ -371,10 +436,13 @@ Review-Queue, Auto-Train-Threshold).
   Konfidenz), `compute_audio_correlation_offset()` (Retry mit groesserem
   Fenster bei niedriger Konfidenz, sonst `SyncError`) - dritter Sync-Modus
   `audio_correlation`, braucht keine trainierte YOLO-Klasse (#22/#23).
-- ✅ `app/cutter/coop_director.py` - kontinuierliches gewichtetes
-  Action-Signal pro Perspektive (`build_action_score`, inkl.
+- ✅ `app/cutter/coop_director.py` - Regelwerk v2 (Abschnitt 4.6):
+  Ereignisse/Momente (`extract_class_events`/`extract_moments`, R1),
+  gewichtetes Action-Signal pro Perspektive (`build_action_score`, R2, inkl.
   Death-Screen-Zustandsmaschine und Verfuegbarkeitsfenster),
-  DP/Viterbi-Director (`run_director`), Segment-Extraktion
+  Pflicht-Ereignisse (`find_must_show`, R5 - VORLAEUFIG), Anker-Rueckkehr
+  (`find_anchor_return`, R6), DP/Viterbi-Director mit Mindestdauer
+  (`run_director`, R3/R4), Kennzahlen (`compute_cut_metrics`, R7), Segment-Extraktion
   (`extract_segments`), Entscheidungs-Begruendung pro Segment
   (`explain_segments` - Ausloeser-Klassen+Gewichte, Score-Vergleich zur
   naechstbesten Alternative, Ausnahmefaelle Death-Screen/Leerlauf/
@@ -426,11 +494,14 @@ Review-Queue, Auto-Train-Threshold).
     ueber dieselbe SSE-Verbindung `/api/events`) - inkl. Checkbox
     "🐞 Debug: Segment-Nummer ins Video einblenden" (#25, gilt nur fuer
     diesen einen Lauf, keine Dauereinstellung - per `dataclasses.replace()`
-    auf einer Kopie der Config gesetzt).
+    auf einer Kopie der Config gesetzt) und Regler "Hoch bewertete
+    Ereignisse ab Gewicht X" (#30, ebenfalls nur fuer diesen Lauf,
+    Startwert `Config.coop_high_event_threshold`). Die Kennzahlen (#32)
+    erscheinen im Live-Log und in der Fertig-Meldung.
 
 Tests: `tests/test_coop_sync.py`, `tests/test_coop_director.py`,
 `tests/test_coop_multicam.py`, `tests/test_fcpxml_multicam.py`,
-`tests/test_coop_audio_sync.py` (100 Tests,
+`tests/test_coop_audio_sync.py` (117 Tests,
 alle gemockt - keine echten Videos/YOLO-Modelle noetig). Die neuen
 WebUI-Routen (`/api/coop/save_settings`, `/api/coop/export`) wurden
 zusaetzlich live gegen den echten Flask-Server getestet (inkl. Schreiben/
@@ -444,6 +515,24 @@ Keine blockierenden offenen Fragen mehr (Drift-Korrektur, Export-Format und
 Coding-Reihenfolge sind in Abschnitt 4 entschieden). Nicht priorisierte
 Erweiterungsideen stehen weiterhin in Abschnitt 4.5 und werden bei Bedarf
 spaeter aufgegriffen.
+
+**Zu ueberdenken (Runde 4):**
+- **R5 (Entscheidung #30, VORLAEUFIG):** Option (b) "jedes hoch bewertete
+  Ereignis ist Pflicht" an echten Matches ausprobieren (Regler fuer die
+  Schwelle, Kennzahlen im Log) und ggf. auf Option (a) "nur Ketten"
+  umstellen (`Config.coop_must_show_mode`).
+- **Ereignisse, die auf mehreren Perspektiven gleichzeitig erscheinen:**
+  erfasst die Klasse "Kill" auch den Killfeed mit Team-Kills, sehen ALLE
+  Perspektiven dasselbe Ereignis (kuenstliche Gleichstaende/Pflicht-Konflikte).
+  Ggf. Klassen trennen ("eigener Kill" vs. "Team-Kill").
+- **Ausgabeform:** ganzes Match (heute) oder Highlight-Zusammenschnitt
+  (Single-Video-Cutter bestimmt die Fenster, Multicam waehlt darin die Perspektive)?
+- **Ton bei Schnitten:** wechselt mit jedem Bildschnitt; Voice-Chat liegt
+  auf jeder Spur doppelt. Durchgehender Ton (Anker/Mix) oder J-/L-Cuts?
+- **Referenz zum Einstellen:** manuell korrigierte Schnitte in Resolve oder
+  ein von Hand geschnittenes Referenz-Match als Massstab fuer Gewichte/Parameter.
+- **Zuschauermodus nach dem Tod:** die Aufnahme zeigt dann die Sicht eines
+  Mitspielers (doppelter Inhalt) - Death-Screen-Klasse sollte das mit abdecken.
 
 **Bekannte Luecke in der UI (noch nicht umgesetzt):** Die in Entscheidung
 #6/#7 beschlossene **visuelle Thumbnail-Bestaetigung** der Sync-Zeitpunkte

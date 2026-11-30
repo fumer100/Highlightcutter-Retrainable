@@ -19,9 +19,11 @@ Ablauf:
   3. Erkennungen + Verfuegbarkeitsfenster jeder Perspektive auf die globale
      (Anker-)Zeitachse umrechnen. Die globale Zeitachse umfasst [0, Dauer
      der Anker-Perspektive] - der Anker "laeuft immer zuerst" (Entscheidung #4).
-  4. Gewichtetes Action-Signal pro Perspektive bauen (inkl. Death-Screen-
+  4. Gewichtetes Action-Signal pro Perspektive bauen (Regelwerk v2: R1
+     Ereignisse statt Einzelbilder, R2 Vor-/Nachlauf, inkl. Death-Screen-
      Zustandsmaschine und Verfuegbarkeitsfenster).
-  5. DP-Director laufen lassen.
+  5. Pflicht-Ereignisse (R5) und Anker-Rueckkehr (R6) bestimmen, dann den
+     DP-Director mit Mindestdauer (R4) und Wechselkosten (R3) laufen lassen.
   6. Segmente extrahieren und zurueck auf die LOKALE Zeit der jeweils
      gewaehlten Perspektive umrechnen - das Ergebnis ist die fertige
      Clip-Liste, Grundlage fuer den (spaeteren) Multicam-Export.
@@ -42,10 +44,22 @@ from config.games import GAMES
 
 from app.cutter.coop_audio_sync import compute_audio_correlation_offset
 from app.cutter.coop_director import (
+    MUST_SHOW_MODE_ALL,
+    REASON_ANCHOR_RETURN,
+    REASON_EARLY_SWITCH,
+    REASON_MUST_SHOW,
+    REASON_PREVIOUS_UNAVAILABLE,
+    REASON_REGULAR,
+    REASON_START,
     PerspectiveTimeline,
     build_action_score,
+    combine_forced,
+    compute_cut_metrics,
     explain_segments,
+    extract_moments,
     extract_segments,
+    find_anchor_return,
+    find_must_show,
     generate_bin_times,
     run_director,
 )
@@ -170,6 +184,7 @@ def analyze_coop_match(
 
     scores = {}
     available = {}
+    moments_by_video = {}
     global_detections_by_video = {}
     for spec in perspectives:
         video_path = spec.video_path
@@ -187,16 +202,42 @@ def analyze_coop_match(
         )
         scores[video_path], available[video_path] = build_action_score(
             timeline, game.coop_event_weights, game.coop_death_screen_class, bin_times,
-            smoothing_window_sec=cfg.coop_smoothing_window_sec,
+            merge_gap_sec=cfg.coop_event_merge_gap_sec,
+            high_event_threshold=cfg.coop_high_event_threshold,
+            high_event_pre_roll_sec=cfg.coop_high_event_pre_roll_sec,
+            post_roll_sec=cfg.coop_event_post_roll_sec,
             death_screen_cooldown_sec=cfg.coop_death_screen_cooldown_sec,
             death_screen_penalty=cfg.coop_death_screen_penalty,
         )
+        moments_by_video[video_path] = extract_moments(
+            global_detections, game.coop_event_weights, game.coop_death_screen_class,
+            merge_gap_sec=cfg.coop_event_merge_gap_sec,
+        )
 
     perspective_ids = [p.video_path for p in perspectives]
+
+    # R5 - Pflicht-Ereignisse. ENTSCHEIDUNG-R5b (VORLAEUFIG): cfg.coop_must_show_mode
+    # ist per Vorgabe "all" (jedes hoch bewertete Ereignis), alternativ "chains".
+    must_show_forced, must_show_events = find_must_show(
+        perspective_ids, moments_by_video, available, bin_times,
+        high_event_threshold=cfg.coop_high_event_threshold,
+        mode=cfg.coop_must_show_mode,
+        chain_gap_sec=cfg.coop_chain_gap_sec,
+        pre_sec=cfg.coop_must_show_pre_sec,
+        post_sec=cfg.coop_must_show_post_sec,
+        conflict_gap_sec=cfg.coop_must_show_conflict_gap_sec,
+    )
+    # R6 - Rueckkehr zum Anker nach Flauten (und Start-Default auf dem Anker).
+    anchor_forced, idle_regions = find_anchor_return(
+        perspective_ids, scores, available, bin_times, anchor_video,
+        idle_return_sec=cfg.coop_idle_return_sec, grace_sec=cfg.coop_idle_grace_sec,
+    )
+
     chosen_path = run_director(
         perspective_ids, scores, available,
         switch_penalty=cfg.coop_switch_penalty, anchor_id=anchor_video,
-        anchor_idle_bonus=cfg.coop_anchor_idle_bonus,
+        bin_size_sec=cfg.coop_bin_size_sec, min_shot_sec=cfg.coop_min_shot_sec,
+        forced=combine_forced(must_show_forced, anchor_forced),
     )
 
     global_segments = extract_segments(bin_times, chosen_path)
@@ -231,6 +272,30 @@ def analyze_coop_match(
         "detections": global_detections_by_video,
         "chosen_path": chosen_path,
         "segments": segments,
+        # Regelwerk v2 - Grundlage fuer Entscheidungs-Log und Kennzahlen (R5/R6/R7).
+        "must_show_forced": must_show_forced,
+        "must_show_events": must_show_events,
+        "anchor_forced": anchor_forced,
+        "idle_regions": idle_regions,
+        "director_params": _director_params(cfg),
+    }
+
+
+def _director_params(cfg: Config) -> dict:
+    """Die fuer Begruendung/Kennzahlen noetigen Director-Parameter eines Laufs."""
+    return {
+        "merge_gap_sec": cfg.coop_event_merge_gap_sec,
+        "high_event_threshold": cfg.coop_high_event_threshold,
+        "high_event_pre_roll_sec": cfg.coop_high_event_pre_roll_sec,
+        "post_roll_sec": cfg.coop_event_post_roll_sec,
+        "switch_penalty": cfg.coop_switch_penalty,
+        "min_shot_sec": cfg.coop_min_shot_sec,
+        "must_show_mode": cfg.coop_must_show_mode,
+        "chain_gap_sec": cfg.coop_chain_gap_sec,
+        "must_show_pre_sec": cfg.coop_must_show_pre_sec,
+        "must_show_post_sec": cfg.coop_must_show_post_sec,
+        "idle_return_sec": cfg.coop_idle_return_sec,
+        "idle_grace_sec": cfg.coop_idle_grace_sec,
     }
 
 
@@ -255,6 +320,12 @@ def _segment_explanation_lines(e: dict, name) -> list[str]:
     else:
         lines.append("    - Ausloeser: keine gewichteten Events erkannt")
 
+    lines.append(f"    - Wechselgrund: {_switch_reason_text(e, name)}")
+    for ev in e.get("must_show_events", []):
+        lines.append(
+            f"    - Pflicht-Ereignis (R5): {', '.join(ev['classes'])} (Gewicht {ev['weight']:g}) "
+            f"bei {_short_time(ev['time'])}"
+        )
     lines.append(f"    - Peak-Score dieser Perspektive im Segment: {e['peak_score']:.1f}")
     if e["runner_up"] is not None:
         lines.append(
@@ -278,13 +349,97 @@ def _segment_explanation_lines(e: dict, name) -> list[str]:
     return lines
 
 
+def _short_time(t: float) -> str:
+    return fmt_time(t).split(" ")[0]
+
+
+def _switch_reason_text(e: dict, name) -> str:
+    """Lesbarer Wechselgrund (R4/R5/R6) fuer Log und Debug-Einblendung."""
+    reason = e.get("switch_reason")
+    if reason == REASON_START:
+        return "Match-Beginn"
+    if reason == REASON_MUST_SHOW:
+        return "Pflicht-Ereignis (R5) - hat Vorrang vor der Mindestdauer"
+    if reason == REASON_ANCHOR_RETURN:
+        return "Rueckkehr zum Anker nach Flaute (R6)"
+    if reason == REASON_PREVIOUS_UNAVAILABLE:
+        return "vorherige Perspektive nicht mehr verfuegbar (Aufnahme zu Ende/noch nicht gestartet)"
+    if reason == REASON_EARLY_SWITCH:
+        es = e.get("early_switch") or {}
+        return (
+            f"vorzeitiger Wechsel nach {es.get('shot_sec', 0.0):.1f}s (R4): Wert {es.get('new_value', 0.0):g} "
+            f">= Startwert {es.get('start_value', 0.0):g} der Einstellung auf {name(es.get('previous', ''))}"
+        )
+    if reason == REASON_REGULAR:
+        return "regulaerer Wechsel (Mindestdauer erfuellt, Wertgewinn > Wechselkosten)"
+    return "unbekannt"
+
+
 def _build_explanations(analysis: dict, game, anchor_video: str, death_screen_cooldown_sec: float) -> list[dict]:
+    params = analysis.get("director_params") or _director_params(Config())
     return explain_segments(
         analysis["segments"], analysis["bin_times"], analysis["scores"], analysis["available"],
         analysis["detections"], game.coop_event_weights, game.coop_death_screen_class,
         death_screen_cooldown_sec=death_screen_cooldown_sec,
         anchor_id=anchor_video,
+        merge_gap_sec=params["merge_gap_sec"],
+        high_event_threshold=params["high_event_threshold"],
+        high_event_pre_roll_sec=params["high_event_pre_roll_sec"],
+        post_roll_sec=params["post_roll_sec"],
+        min_shot_sec=params["min_shot_sec"],
+        must_show_forced=analysis.get("must_show_forced"),
+        anchor_forced=analysis.get("anchor_forced"),
+        must_show_events=analysis.get("must_show_events"),
     )
+
+
+def _total_duration(analysis: dict) -> float:
+    bins = analysis["bin_times"]
+    if not bins:
+        return 0.0
+    bin_size = bins[1] - bins[0] if len(bins) > 1 else 0.0
+    return bins[-1] + bin_size - bins[0]
+
+
+def build_cut_metrics(analysis: dict, game, anchor_video: str, death_screen_cooldown_sec: float) -> dict:
+    """R7: Kennzahlen zum Schnittrhythmus eines analyze_coop_match()-Ergebnisses."""
+    params = analysis.get("director_params") or _director_params(Config())
+    explanations = _build_explanations(analysis, game, anchor_video, death_screen_cooldown_sec)
+    return compute_cut_metrics(
+        explanations, _total_duration(analysis), min_shot_sec=params["min_shot_sec"],
+        must_show_event_count=len(analysis.get("must_show_events") or []),
+    )
+
+
+def format_cut_metrics(metrics: dict) -> list[str]:
+    """R7: Kennzahlen als Textzeilen (Entscheidungs-Log + Live-Log der WebUI)."""
+    return [
+        f"Segmente: {metrics['segment_count']}  |  Wechsel: {metrics['switch_count']} "
+        f"({metrics['switches_per_minute']:.1f} pro Minute)",
+        f"Einstellungsdauer: Mittel {metrics['mean_shot_sec']:.1f}s, Median {metrics['median_shot_sec']:.1f}s, "
+        f"kuerzeste {metrics['min_shot_sec']:.1f}s",
+        f"Einstellungen unter {metrics['min_shot_threshold_sec']:g}s: {metrics['short_shot_count']} "
+        f"({metrics['short_shot_share'] * 100:.0f}%)",
+        f"Vorzeitige Wechsel (R4): {metrics['early_switch_count']}  |  "
+        f"Pflicht-Ereignisse (R5): {metrics['must_show_event_count']} "
+        f"(davon {metrics['must_show_switch_count']} mit Wechsel)  |  "
+        f"Anker-Rueckkehr (R6): {metrics['anchor_return_count']}",
+    ]
+
+
+def _format_params(params: dict) -> list[str]:
+    mode = params["must_show_mode"]
+    mode_text = (
+        "jedes hoch bewertete Ereignis" if mode == MUST_SHOW_MODE_ALL
+        else f"nur Ketten ueber >= 2 Perspektiven (Abstand <= {params['chain_gap_sec']:g}s)"
+    )
+    return [
+        f"Hoch bewertet ab Gewicht {params['high_event_threshold']:g}  |  Vorlauf {params['high_event_pre_roll_sec']:g}s, "
+        f"Nachlauf {params['post_roll_sec']:g}s  |  Wechselkosten {params['switch_penalty']:g} Punkt-Sekunden",
+        f"Mindestdauer {params['min_shot_sec']:g}s  |  Pflicht-Ereignisse: {mode_text} "
+        f"[{params['must_show_pre_sec']:g}s vorher bis {params['must_show_post_sec']:g}s nachher] (VORLAEUFIG)",
+        f"Anker-Rueckkehr ab {params['idle_return_sec']:g}s Flaute, nach {params['idle_grace_sec']:g}s",
+    ]
 
 
 def format_decision_log(analysis: dict, game, anchor_video: str, death_screen_cooldown_sec: float,
@@ -309,13 +464,29 @@ def format_decision_log(analysis: dict, game, anchor_video: str, death_screen_co
         return labels.get(video_path) or Path(video_path).stem
 
     explanations = _build_explanations(analysis, game, anchor_video, death_screen_cooldown_sec)
+    params = analysis.get("director_params") or _director_params(Config())
+    metrics = compute_cut_metrics(
+        explanations, _total_duration(analysis), min_shot_sec=params["min_shot_sec"],
+        must_show_event_count=len(analysis.get("must_show_events") or []),
+    )
 
     lines = [
         "COOP-Multicam-Director - Entscheidungs-Log",
         "=" * 78,
         "Erklaert pro Segment, warum der Director zu diesem Zeitpunkt auf diese",
-        "Perspektive geschnitten hat (ausloesende YOLO-Klassen, Score-Vergleich zur",
-        "naechstbesten Alternative, Ausnahmefaelle wie Leerlauf/Death-Screen).",
+        "Perspektive geschnitten hat (ausloesende YOLO-Klassen, Wechselgrund,",
+        "Score-Vergleich zur naechstbesten Alternative, Ausnahmefaelle wie",
+        "Leerlauf/Death-Screen).",
+        "",
+        "Kennzahlen (R7)",
+        "-" * 78,
+        *format_cut_metrics(metrics),
+        "",
+        "Regel-Parameter dieses Laufs",
+        "-" * 78,
+        *_format_params(params),
+        "",
+        "=" * 78,
         "",
     ]
 
@@ -420,7 +591,12 @@ def export_coop_multicam_fcpxml(
           f"{len(analysis['segments'])} Director-Segmente).")
     print(f"[COOP-FCPXML] Entscheidungs-Log gespeichert: {decision_log_path}")
 
+    metrics = build_cut_metrics(analysis, game, anchor_video, cfg.coop_death_screen_cooldown_sec)
+    for line in format_cut_metrics(metrics):
+        print(f"[COOP-Kennzahlen] {line}")
+
     return {
+        "metrics": metrics,
         "output_path": output_path,
         "decision_log_path": decision_log_path,
         "offsets": analysis["offsets"],

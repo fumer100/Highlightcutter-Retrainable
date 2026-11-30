@@ -615,6 +615,7 @@ select {
 .input-with-btn { display: flex; gap: 8px; }
 .input-with-btn input { flex: 1; }
 .form-row small { color: var(--text-dim); font-size: 10.5px; }
+.form-row input.coop-threshold-slider { width: 100%; max-width: 360px; accent-color: var(--accent, #4f8cff); }
 .info-row {
   background: var(--bg-alt);
   border-radius: 6px;

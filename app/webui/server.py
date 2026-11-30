@@ -14,6 +14,7 @@ Server-Sent-Events statt der pywebview-JS-Bruecke.
 import dataclasses
 import hashlib
 import json
+import math
 import os
 import queue
 import re
@@ -676,6 +677,8 @@ class Core:
             "coopSyncClass": game.coop_sync_class,
             "coopDeathScreenClass": game.coop_death_screen_class,
             "coopEventWeights": game.coop_event_weights,
+            # Startwert des Reglers "hoch bewertet ab Gewicht X" (R2/R5) im COOP-Export-Panel.
+            "coopHighEventThresholdDefault": self.cfg.coop_high_event_threshold,
         }
 
     def delete_game(self, name: str, confirm_name: str):
@@ -829,14 +832,24 @@ class Core:
 
         return {"ok": True, "gameInfo": self.get_game_info(name)}
 
-    def start_coop_export(self, perspectives: list, output_name: str = "", debug_segment_titles: bool = False):
+    def start_coop_export(self, perspectives: list, output_name: str = "", debug_segment_titles: bool = False,
+                          high_event_threshold=None):
         """
         perspectives: [{"path": str, "syncMode": "yolo_class"|"manual_timecode",
                          "manualValue": str}, ...] - perspectives[0] ist IMMER die
         Anker-Perspektive (Reihenfolge entscheidet, siehe Roadmap Entscheidung #4).
+        high_event_threshold: optionaler Regler-Wert "hoch bewertet ab Gewicht X"
+                         (R2/R5) - gilt nur fuer DIESEN Lauf, None = Config-Standard.
         """
         if self.cancel_event is not None:
             return {"ok": False, "error": "Es laeuft bereits ein Vorgang."}
+        if high_event_threshold is not None:
+            try:
+                high_event_threshold = float(high_event_threshold)
+            except (TypeError, ValueError):
+                return {"ok": False, "error": f"Ungueltige Schwelle fuer hoch bewertete Ereignisse: {high_event_threshold!r}"}
+            if not math.isfinite(high_event_threshold):
+                return {"ok": False, "error": "Die Schwelle fuer hoch bewertete Ereignisse muss eine endliche Zahl sein."}
         if (err := self._require_model()):
             return err
         if not perspectives or len(perspectives) < 2:
@@ -870,12 +883,13 @@ class Core:
         self.cancel_event = threading.Event()
         threading.Thread(
             target=self._coop_export_worker,
-            args=(specs, labels, output_path, self.cancel_event, bool(debug_segment_titles)),
+            args=(specs, labels, output_path, self.cancel_event, bool(debug_segment_titles), high_event_threshold),
             daemon=True,
         ).start()
         return {"ok": True}
 
-    def _coop_export_worker(self, perspectives, labels, output_path, cancel_event, debug_segment_titles=False):
+    def _coop_export_worker(self, perspectives, labels, output_path, cancel_event, debug_segment_titles=False,
+                            high_event_threshold=None):
         real_stdout = sys.stdout
         sys.stdout = _LogStream(self)
         self._push("busy", True)
@@ -886,6 +900,11 @@ class Core:
             # Debug-Option gilt nur fuer DIESEN Lauf - self.cfg bleibt unveraendert
             # (keine persistente Einstellung, siehe COOP-Export-Panel in der WebUI).
             run_cfg = dataclasses.replace(self.cfg, coop_debug_segment_titles=debug_segment_titles)
+            # Regler "hoch bewertet ab Gewicht X" (R2/R5) - ebenfalls nur fuer diesen Lauf.
+            if high_event_threshold is not None:
+                run_cfg = dataclasses.replace(run_cfg, coop_high_event_threshold=high_event_threshold)
+            print(f"[COOP] Hoch bewertete Ereignisse ab Gewicht {run_cfg.coop_high_event_threshold:g} "
+                  f"(Pflicht-Ereignis-Modus: {run_cfg.coop_must_show_mode}).")
 
             result = export_coop_multicam_fcpxml(
                 perspectives=perspectives,
@@ -898,9 +917,12 @@ class Core:
             )
 
             self._push("status", "COOP-Export fertig")
+            metrics = result["metrics"]
             self._push("done", {
                 "message": (
-                    f"{result['segment_count']} Director-Segmente, {len(perspectives)} Perspektiven-Spuren. "
+                    f"{result['segment_count']} Director-Segmente, {len(perspectives)} Perspektiven-Spuren, "
+                    f"{metrics['switches_per_minute']:.1f} Wechsel/Min, "
+                    f"Einstellungen im Mittel {metrics['mean_shot_sec']:.1f}s. "
                     f"Datei: {output_path}\nEntscheidungs-Log: {result['decision_log_path']}"
                 ),
             })
@@ -1800,6 +1822,7 @@ def api_coop_export():
     d = request.get_json(force=True)
     return jsonify(core.start_coop_export(
         d.get("perspectives", []), d.get("outputName") or "", bool(d.get("debugSegmentTitles", False)),
+        d.get("highEventThreshold"),
     ))
 
 

@@ -97,7 +97,7 @@ class AnalyzeCoopMatchEndToEndTest(unittest.TestCase):
 
     def _run(self, **cfg_overrides):
         perspectives = [PerspectiveSyncSpec(video_path="anchor.mp4"), PerspectiveSyncSpec(video_path="p2.mp4")]
-        cfg = Config(coop_bin_size_sec=1.0, coop_switch_penalty=1.0, coop_anchor_idle_bonus=0.0, **cfg_overrides)
+        cfg = Config(coop_bin_size_sec=1.0, coop_switch_penalty=1.0, **cfg_overrides)
         return cm.analyze_coop_match(perspectives, cfg, "CoopEndToEnd")
 
     def test_offset_computed_from_sync_class_detections(self):
@@ -115,11 +115,19 @@ class AnalyzeCoopMatchEndToEndTest(unittest.TestCase):
         p2_segments = [s for s in result["segments"] if s["perspective"] == "p2.mp4"]
         self.assertEqual(len(p2_segments), 1)
         seg = p2_segments[0]
-        # global [0, 7) -> lokale Zeit von p2 ist global + offset(2.0)
-        self.assertAlmostEqual(seg["global_start"], 0.0)
+        # Kill bei p2-lokal 7.0 = global 5.0. Regelwerk v2: Match beginnt auf dem
+        # Anker (R6), p2 kommt mit 2s Vorlauf (R2/R5) ab global 3.0 ins Bild und
+        # bleibt bis zum Ende seiner Aufnahme (global 6.0, letzter Bin [6, 7)).
+        # Lokale Zeit von p2 = global + offset(2.0), gekappt auf die Videolaenge 8.0.
+        self.assertAlmostEqual(seg["global_start"], 3.0)
         self.assertAlmostEqual(seg["global_end"], 7.0)
-        self.assertAlmostEqual(seg["local_start"], 2.0)
+        self.assertAlmostEqual(seg["local_start"], 5.0)
         self.assertAlmostEqual(seg["local_end"], 8.0)
+
+    def test_match_starts_on_anchor(self):
+        result = self._run()
+        self.assertEqual(result["segments"][0]["perspective"], "anchor.mp4")
+        self.assertAlmostEqual(result["segments"][0]["global_start"], 0.0)
 
     def test_segments_are_clamped_to_each_perspectives_own_video_duration(self):
         result = self._run()
@@ -134,11 +142,13 @@ class AnalyzeCoopMatchEndToEndTest(unittest.TestCase):
 
     def test_p2_becomes_unavailable_after_its_recording_ends(self):
         result = self._run()
-        anchor_segments = [s for s in result["segments"] if s["perspective"] == "anchor.mp4"]
-        self.assertTrue(anchor_segments)
         # Nach Ende von p2's Aufnahme (global 6.0, siehe availability) muss
         # wieder auf den Anker geschnitten werden.
-        self.assertTrue(all(s["global_start"] >= 6.0 for s in anchor_segments))
+        last = result["segments"][-1]
+        self.assertEqual(last["perspective"], "anchor.mp4")
+        self.assertGreaterEqual(last["global_start"], 6.0)
+        p2_seg = next(s for s in result["segments"] if s["perspective"] == "p2.mp4")
+        self.assertLessEqual(p2_seg["global_end"], last["global_start"])
 
 
 class AudioCorrelationSyncIntegrationTest(unittest.TestCase):
@@ -226,7 +236,7 @@ class ExportCoopMulticamFcpxmlTest(unittest.TestCase):
 
     def test_writes_valid_multicam_fcpxml_with_three_lanes(self):
         perspectives = [PerspectiveSyncSpec(video_path="anchor.mp4"), PerspectiveSyncSpec(video_path="p2.mp4")]
-        cfg = Config(coop_bin_size_sec=1.0, coop_switch_penalty=1.0, coop_anchor_idle_bonus=0.0)
+        cfg = Config(coop_bin_size_sec=1.0, coop_switch_penalty=1.0)
         output_path = str(Path(self._tmpdir.name) / "match.fcpxml")
 
         result = cm.export_coop_multicam_fcpxml(
@@ -254,9 +264,42 @@ class ExportCoopMulticamFcpxmlTest(unittest.TestCase):
         self.assertIn("Spieler 2", log_text)
         self.assertIn("Kill (Gewicht 100", log_text)  # Ausloeser des Kill-Events auf p2
 
+    def test_decision_log_and_result_contain_cut_metrics_and_switch_reasons(self):
+        # R7 Kennzahlen + Wechselgruende (R5 Pflicht-Ereignis) im Log und im Rueckgabewert.
+        perspectives = [PerspectiveSyncSpec(video_path="anchor.mp4"), PerspectiveSyncSpec(video_path="p2.mp4")]
+        output_path = str(Path(self._tmpdir.name) / "metrics.fcpxml")
+
+        result = cm.export_coop_multicam_fcpxml(perspectives, Config(coop_bin_size_sec=1.0),
+                                                "CoopFcpxmlExport", output_path)
+
+        metrics = result["metrics"]
+        self.assertEqual(metrics["segment_count"], result["segment_count"])
+        self.assertEqual(metrics["must_show_event_count"], 1)
+        log_text = Path(result["decision_log_path"]).read_text(encoding="utf-8")
+        self.assertIn("Kennzahlen (R7)", log_text)
+        self.assertIn("pro Minute", log_text)
+        self.assertIn("Wechselgrund: Match-Beginn", log_text)
+        self.assertIn("Wechselgrund: Pflicht-Ereignis (R5)", log_text)
+        self.assertIn("Pflicht-Ereignis (R5): Kill (Gewicht 100)", log_text)
+        self.assertIn("Hoch bewertet ab Gewicht 7", log_text)
+
+    def test_high_event_threshold_controls_must_show(self):
+        # WebUI-Regler: Schwelle ueber dem Kill-Gewicht -> kein Pflicht-Ereignis mehr.
+        perspectives = [PerspectiveSyncSpec(video_path="anchor.mp4"), PerspectiveSyncSpec(video_path="p2.mp4")]
+        output_path = str(Path(self._tmpdir.name) / "threshold.fcpxml")
+
+        result = cm.export_coop_multicam_fcpxml(
+            perspectives, Config(coop_bin_size_sec=1.0, coop_high_event_threshold=200.0),
+            "CoopFcpxmlExport", output_path)
+
+        self.assertEqual(result["metrics"]["must_show_event_count"], 0)
+        log_text = Path(result["decision_log_path"]).read_text(encoding="utf-8")
+        self.assertIn("Hoch bewertet ab Gewicht 200", log_text)
+        self.assertNotIn("Wechselgrund: Pflicht-Ereignis", log_text)
+
     def test_debug_segment_titles_disabled_by_default(self):
         perspectives = [PerspectiveSyncSpec(video_path="anchor.mp4"), PerspectiveSyncSpec(video_path="p2.mp4")]
-        cfg = Config(coop_bin_size_sec=1.0, coop_switch_penalty=1.0, coop_anchor_idle_bonus=0.0)
+        cfg = Config(coop_bin_size_sec=1.0, coop_switch_penalty=1.0)
         output_path = str(Path(self._tmpdir.name) / "nodebug.fcpxml")
 
         cm.export_coop_multicam_fcpxml(perspectives, cfg, "CoopFcpxmlExport", output_path)
@@ -266,7 +309,7 @@ class ExportCoopMulticamFcpxmlTest(unittest.TestCase):
 
     def test_debug_segment_titles_enabled_via_config(self):
         perspectives = [PerspectiveSyncSpec(video_path="anchor.mp4"), PerspectiveSyncSpec(video_path="p2.mp4")]
-        cfg = Config(coop_bin_size_sec=1.0, coop_switch_penalty=1.0, coop_anchor_idle_bonus=0.0,
+        cfg = Config(coop_bin_size_sec=1.0, coop_switch_penalty=1.0,
                      coop_debug_segment_titles=True)
         output_path = str(Path(self._tmpdir.name) / "withdebug.fcpxml")
 
@@ -287,7 +330,7 @@ class ExportCoopMulticamFcpxmlTest(unittest.TestCase):
 
     def test_debug_title_text_matches_decision_log_entry(self):
         perspectives = [PerspectiveSyncSpec(video_path="anchor.mp4"), PerspectiveSyncSpec(video_path="p2.mp4")]
-        cfg = Config(coop_bin_size_sec=1.0, coop_switch_penalty=1.0, coop_anchor_idle_bonus=0.0,
+        cfg = Config(coop_bin_size_sec=1.0, coop_switch_penalty=1.0,
                      coop_debug_segment_titles=True)
         output_path = str(Path(self._tmpdir.name) / "withdebug2.fcpxml")
 
@@ -320,7 +363,7 @@ class ExportCoopMulticamFcpxmlTest(unittest.TestCase):
                           fake_detections[video_path]), \
              patch.object(cm, "get_video_duration", lambda video_path: fake_durations[video_path]):
             perspectives = [PerspectiveSyncSpec(video_path="anchor.mp4"), PerspectiveSyncSpec(video_path="p2.mp4")]
-            cfg = Config(coop_bin_size_sec=1.0, coop_switch_penalty=1.0, coop_anchor_idle_bonus=0.01)
+            cfg = Config(coop_bin_size_sec=1.0, coop_switch_penalty=1.0)
             output_path = str(Path(self._tmpdir.name) / "match2.fcpxml")
             result = cm.export_coop_multicam_fcpxml(
                 perspectives, cfg, "CoopFcpxmlExportDeathScreen", output_path,
