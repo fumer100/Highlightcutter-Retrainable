@@ -193,10 +193,14 @@ class Config:
     coop_switch_penalty: float = 5.0  # "Regie-Stil"-Regler der DP: hoeher = ruhigerer Schnitt, weniger Perspektivwechsel
     # sync_mode="audio_correlation": Sync-Offset per Kreuzkorrelation der Lautstaerke-Huellkurve
     # (RMS), ohne trainierte YOLO-Klasse - z.B. wenn alle Spieler kurz vor dem Match etwas sagen.
-    coop_audio_calibration_window_sec: float = 15.0  # wie viele Sekunden vom Anfang jeder Aufnahme geladen werden
-    coop_audio_calibration_retry_window_sec: float = 45.0  # groesseres Fenster, falls die Konfidenz zu niedrig ist
+    coop_audio_calibration_window_sec: float = 45.0  # wie viele Sekunden vom Anfang jeder Aufnahme geladen werden
+    coop_audio_calibration_retry_window_sec: float = 90.0  # groesseres Fenster, falls die Konfidenz zu niedrig ist
     coop_audio_max_lag_sec: float = 15.0  # gesuchter Versatz-Bereich (deckt Aufnahme-Start-Unkoordiniertheit ab)
     coop_audio_min_confidence: float = 0.3  # darunter gilt die Korrelation als zu unsicher (0-1)
+    # Debug: blendet "Segment #001 - <Perspektive>" oben mittig als eigene Titel-Spur in die
+    # FCPXML ein (siehe app/export/fcpxml_exporter.build_fcpxml_multicam) - zum Abgleich mit
+    # dem Entscheidungs-Log, ohne dieses separat oeffnen zu muessen.
+    coop_debug_segment_titles: bool = False
 
 
 def fmt_time(sec: float) -> str:

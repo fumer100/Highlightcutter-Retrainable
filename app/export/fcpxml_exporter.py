@@ -135,6 +135,8 @@ def build_fcpxml_multicam(
     width: int,
     height: int,
     project_name: str,
+    debug_segment_titles: bool = False,
+    debug_segment_texts: list[str] | None = None,
 ) -> str:
     """
     Baut eine FCPXML-Timeline mit MEHREREN Videospuren fuer den
@@ -163,6 +165,21 @@ def build_fcpxml_multicam(
               nach global_start (direkt aus analyze_coop_match()["segments"]).
     global_duration_sec: Gesamtlaenge der Timeline (i.d.R. die Dauer der
                           Anker-Perspektive).
+    debug_segment_titles: Debug-Option - blendet pro Segment "Segment #001 -
+                          <Perspektive>" oben mittig als eigene, editierbare
+                          Titel-Spur (lane N+2, ueber der Auto-Schnitt-Spur)
+                          ein. Nutzt das FCPXML-"Basic Title"-Effekt-UID, das
+                          DaVinci Resolve beim Import auf seinen eigenen
+                          Text+-Generator abbildet (kein natives Apple-Motion-
+                          Template noetig).
+    debug_segment_texts: optional - EIN mehrzeiliger Text pro Segment
+                          (gleiche Reihenfolge/Laenge wie `segments`), der
+                          statt des kurzen "Segment #001 - Perspektive"-Labels
+                          als Titel-Inhalt angezeigt wird (z.B. der komplette
+                          Entscheidungs-Log-Eintrag inkl. Ausloeser/Peak-Score/
+                          Alternative/Ausnahmefaelle - siehe
+                          coop_multicam.build_debug_title_texts()). Ohne
+                          diesen Parameter (None) bleibt es beim kurzen Label.
     """
     fps = Fraction(fps_num, fps_den)
     frame_duration_frac = Fraction(1, 1) / fps
@@ -171,7 +188,7 @@ def build_fcpxml_multicam(
     asset_ids = {}
     resource_lines = [
         f'    <format id="r1" name="CoopMulticamFormat" frameDuration="{frame_duration}" '
-        f'width="{width}" height="{height}"/>',
+        f'width="{width}" height="{height}" colorSpace="1-1-1 (Rec. 709)"/>',
     ]
     for idx, persp in enumerate(perspectives):
         asset_id = f"r{idx + 2}"
@@ -182,6 +199,13 @@ def build_fcpxml_multicam(
             f'    <asset id="{asset_id}" name="{escape(Path(persp["video_path"]).name)}" '
             f'src="{escape(asset_uri)}" start="0s" duration="{asset_duration}" '
             f'hasVideo="1" hasAudio="1" format="r1" audioSources="1" audioChannels="2"/>'
+        )
+
+    title_effect_id = f"r{len(perspectives) + 2}"
+    if debug_segment_titles:
+        resource_lines.append(
+            f'    <effect id="{title_effect_id}" name="Basic Title" '
+            f'uid=".../Titles.localized/Build In:Out.localized/Basic Title.localized/Basic Title.moti"/>'
         )
 
     global_duration_frames = round(global_duration_sec * fps)
@@ -236,7 +260,7 @@ def build_fcpxml_multicam(
     # --- Oberste Spur: Auto-Schnitt-Vorschlag des Directors (luecklos) ---
     top_lane = len(perspectives) + 1
     offset_frames = 0
-    for seg in segments:
+    for seg_idx, seg in enumerate(segments, start=1):
         asset_id = asset_ids.get(seg["perspective"])
         if asset_id is None:
             continue
@@ -247,11 +271,71 @@ def build_fcpxml_multicam(
             dur_frames = max(1, global_duration_frames - offset_frames)
 
         name = escape(f"Director: {Path(seg['perspective']).stem}")
-        lines.append(
-            f'              <asset-clip ref="{asset_id}" name="{name}" lane="{top_lane}" '
-            f'offset="{_frames_time(offset_frames, fps)}" start="{_frames_time(start_frames, fps)}" '
-            f'duration="{_frames_time(dur_frames, fps)}"/>'
-        )
+        start_t = _frames_time(start_frames, fps)
+        dur_t = _frames_time(dur_frames, fps)
+
+        if not debug_segment_titles:
+            lines.append(
+                f'              <asset-clip ref="{asset_id}" name="{name}" lane="{top_lane}" '
+                f'offset="{_frames_time(offset_frames, fps)}" start="{start_t}" duration="{dur_t}"/>'
+            )
+        else:
+            # Der Debug-Titel wird als CONNECTED CLIP innerhalb des Director-
+            # asset-clips verschachtelt (statt als eigenstaendiges Geschwister-
+            # Element direkt am Timeline-Gap) - exakt wie bei Final Cut/Resolve
+            # ueblich und von Resolve beim Import auch so erwartet, damit das
+            # "Basic Title" tatsaechlich ueber dem Video compositet wird statt
+            # unsichtbar zu bleiben. lane="1" ist hier relativ zu DIESEM Clip
+            # (eine Lane hoeher als sein direkter Elter), nicht zur Gesamt-
+            # Timeline. offset eines verschachtelten Clips wird im Koordinaten-
+            # system des Elternclips geschrieben (offset = parent "start", da
+            # der Titel exakt zeitgleich mit dem Clip beginnen und enden soll).
+            lines.append(
+                f'              <asset-clip ref="{asset_id}" name="{name}" lane="{top_lane}" '
+                f'offset="{_frames_time(offset_frames, fps)}" start="{start_t}" duration="{dur_t}">'
+            )
+
+            segment_label = escape(f"Segment #{seg_idx:03d} - {Path(seg['perspective']).stem}")
+            rich_text = debug_segment_texts[seg_idx - 1] if debug_segment_texts is not None and seg_idx - 1 < len(debug_segment_texts) else None
+            display_text = escape(rich_text) if rich_text is not None else segment_label
+            # Oben mittig: x=0 (horizontal zentriert), y positiv = Richtung oberer Bildrand.
+            # WICHTIG: adjust-transform "position" ist laut Apple-FCPXML-Referenz NICHT in
+            # Pixeln, sondern in PROZENT DER FRAME-HOEHE angegeben (z.B. verschiebt
+            # position="0 10" bei 1080px Hoehe um 108px - 10% von 1080). Der fruehere Code
+            # schrieb hier faelschlich einen Pixelwert (height * 0.42), der dann als
+            # "42 * height Prozent" interpretiert wurde und den Titel weit ausserhalb des
+            # sichtbaren Bildes platzierte. Da unsere Zielposition oehnehin "42% der
+            # Frame-Hoehe nach oben" ist, ist der korrekte Wert einfach die Konstante 42
+            # (unabhaengig von der tatsaechlichen Aufloesung).
+            # Der ausfuehrliche Entscheidungs-Log-Text (mehrzeilig) braucht mehr Platz und
+            # ist links ausgerichtet (wie ein Log-Block), der kurze Fallback bleibt mittig
+            # oben mit grosser Schrift.
+            if rich_text is not None:
+                title_y = 10
+                font_size = 26
+                alignment = "left"
+            else:
+                title_y = 42
+                font_size = 48
+                alignment = "center"
+            style_id = f"segTitleStyle{seg_idx}"
+            lines.append(
+                f'                <title ref="{title_effect_id}" name="{segment_label}" '
+                f'lane="1" offset="{start_t}" start="0s" duration="{dur_t}">'
+            )
+            lines.append(f'                  <adjust-transform position="0 {title_y}"/>')
+            lines.append("                  <text>")
+            lines.append(f'                    <text-style ref="{style_id}">{display_text}</text-style>')
+            lines.append("                  </text>")
+            lines.append(
+                f'                  <text-style-def id="{style_id}">'
+                f'<text-style font="Helvetica" fontSize="{font_size}" fontFace="Bold" '
+                f'fontColor="1 1 1 1" alignment="{alignment}" strokeColor="0 0 0 1" strokeWidth="2"/>'
+                "</text-style-def>"
+            )
+            lines.append("                </title>")
+            lines.append("              </asset-clip>")
+
         offset_frames += dur_frames
 
     lines += [

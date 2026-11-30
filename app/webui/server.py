@@ -829,7 +829,7 @@ class Core:
 
         return {"ok": True, "gameInfo": self.get_game_info(name)}
 
-    def start_coop_export(self, perspectives: list, output_name: str = ""):
+    def start_coop_export(self, perspectives: list, output_name: str = "", debug_segment_titles: bool = False):
         """
         perspectives: [{"path": str, "syncMode": "yolo_class"|"manual_timecode",
                          "manualValue": str}, ...] - perspectives[0] ist IMMER die
@@ -870,12 +870,12 @@ class Core:
         self.cancel_event = threading.Event()
         threading.Thread(
             target=self._coop_export_worker,
-            args=(specs, labels, output_path, self.cancel_event),
+            args=(specs, labels, output_path, self.cancel_event, bool(debug_segment_titles)),
             daemon=True,
         ).start()
         return {"ok": True}
 
-    def _coop_export_worker(self, perspectives, labels, output_path, cancel_event):
+    def _coop_export_worker(self, perspectives, labels, output_path, cancel_event, debug_segment_titles=False):
         real_stdout = sys.stdout
         sys.stdout = _LogStream(self)
         self._push("busy", True)
@@ -883,10 +883,13 @@ class Core:
             os.makedirs(COOP_OUTPUT_DIR, exist_ok=True)
             self._sync_model_path()
             self._push("status", f"COOP-Multicam-Analyse ({len(perspectives)} Perspektiven) ...")
+            # Debug-Option gilt nur fuer DIESEN Lauf - self.cfg bleibt unveraendert
+            # (keine persistente Einstellung, siehe COOP-Export-Panel in der WebUI).
+            run_cfg = dataclasses.replace(self.cfg, coop_debug_segment_titles=debug_segment_titles)
 
             result = export_coop_multicam_fcpxml(
                 perspectives=perspectives,
-                cfg=self.cfg,
+                cfg=run_cfg,
                 game_name=self.current_game,
                 output_path=output_path,
                 labels=labels,
@@ -1795,7 +1798,9 @@ def api_coop_save_settings():
 @app.route("/api/coop/export", methods=["POST"])
 def api_coop_export():
     d = request.get_json(force=True)
-    return jsonify(core.start_coop_export(d.get("perspectives", []), d.get("outputName") or ""))
+    return jsonify(core.start_coop_export(
+        d.get("perspectives", []), d.get("outputName") or "", bool(d.get("debugSegmentTitles", False)),
+    ))
 
 
 @app.route("/api/start_processing", methods=["POST"])

@@ -155,6 +155,7 @@ Action-Signal `score_i(t)` einer Perspektive baut sich daraus auf:
 | 22 | Dritter Sync-Modus **`audio_correlation`**: Offset per Kreuzkorrelation der Lautstaerke-HUELLKURVE (RMS, nicht absolute dB-Werte) zwischen Anker und jeder anderen Perspektive - braucht keine trainierte YOLO-Klasse, funktioniert spielunabhaengig (siehe 4.3 fuer die Mechanik) | ✅ entschieden |
 | 23 | Die Korrelation laeuft nur auf einem **kurzen Kalibrierungsfenster am Anfang** jeder Aufnahme (nicht ueber das ganze Match) - billiger und eindeutiger, besonders wenn bewusst ein gemeinsames Audio-Ereignis provoziert wird (z.B. "Ich starte jetzt die Aufnahme" sagen). Bei niedriger Konfidenz automatischer Retry mit groesserem Fenster, danach Fehler (Fallback: manuell/YOLO-Klasse) | ✅ entschieden |
 | 24 | UI: Die Anker-Zeile selbst kann `audio_correlation` nicht als Zustand haben (sie ist die Referenz), bekommt stattdessen eine **Sammel-Aktion im eigenen Dropdown** ("🎧 Audio-Kalibrierung fuer alle anderen uebernehmen") - einmal am Anker gewaehlt, wird direkt bei **allen anderen** Perspektiven-Zeilen Audio-Kalibrierung eingestellt, statt es Zeile fuer Zeile einzeln umzustellen. Die Anker-Zeile selbst springt danach visuell zurueck auf "Auto" (ihr echter, aber ungenutzter Default) | ✅ entschieden |
+| 25 | **Debug-Option** (pro Export-Lauf, keine Dauereinstellung): blendet "Segment #001 - \<Perspektive\>" oben mittig als eigene, editierbare Titel-Spur in die FCPXML ein - zum visuellen Abgleich mit dem Entscheidungs-Log, ohne dieses separat oeffnen zu muessen (siehe 4.4 fuer die Mechanik) | ✅ entschieden |
 
 ### 4.1 FCPXML-Spur-Architektur (Verfeinerung von #19)
 
@@ -211,7 +212,7 @@ trainierte YOLO-Klasse, funktioniert fuer jedes Spiel sofort:
   Lautstaerkeverlaufs (RMS) verglichen - z-normalisiert, damit nur die
   Form zaehlt, nicht der Pegel.
 - Es wird NUR ein **kurzes Kalibrierungsfenster am Anfang** jeder Aufnahme
-  geladen (Default 15s), nicht das ganze Match - schneller und vor allem
+  geladen (Default 45s), nicht das ganze Match - schneller und vor allem
   eindeutiger (keine Gefahr, irgendwo mitten im langen Match einen
   aehnlich klingenden, aber falschen Moment zu finden).
 - Funktioniert am besten mit einem **bewussten gemeinsamen Audio-Ereignis**
@@ -219,7 +220,7 @@ trainierte YOLO-Klasse, funktioniert fuer jedes Spiel sofort:
   Aufnahme") - das ist eine Aufnahme-Konvention, keine Code-Anforderung.
 - **Konfidenz-Check**: wie eindeutig sich der gefundene Korrelations-Peak
   von der naechstbesten Alternative abhebt (0-1). Bei niedriger Konfidenz
-  automatischer Retry mit einem groesseren Fenster (Default 45s); wenn
+  automatischer Retry mit einem groesseren Fenster (Default 90s); wenn
   auch das unsicher bleibt, wird ein klarer Fehler geworfen statt einen
   unsicheren Treffer stillschweigend zu uebernehmen - dann muss die
   Perspektive stattdessen manuell oder per YOLO-Sync-Klasse synchronisiert
@@ -248,7 +249,85 @@ Audio-/Video-Abhaengigkeit nicht in das sonst dependency-freie
 `coop_sync.py` wandert; der Anker-Sync-Zeitpunkt wird dabei bewusst nur
 LAZY berechnet (siehe Punkt oben).
 
-### 4.4 Weitere Brainstorming-Ideen (nicht priorisiert)
+### 4.4 Debug-Segment-Titel (Verfeinerung von #25)
+
+Pro Export-Lauf zuschaltbare Debug-Option (keine Dauereinstellung, siehe
+`Config.coop_debug_segment_titles` / Checkbox im Export-Panel):
+
+- Fuer jedes Segment der Auto-Schnitt-Spur wird "Segment #001 - \<Perspektive\>"
+  (gleiche Nummerierung wie im Entscheidungs-Log) **oben mittig** als
+  Text-Overlay eingeblendet - direkter visueller Abgleich beim
+  Durchscrubben der Timeline in Resolve, ohne staendig in die
+  `_decision_log.txt` wechseln zu muessen.
+- Technisch als **eigener `<title>`-Clip, verschachtelt als Kind-Element
+  im jeweiligen Director-`asset-clip`** umgesetzt (lane="1" relativ zu
+  diesem Clip), NICHT als Marker und NICHT als eigenstaendiges
+  Geschwister-Element direkt am Timeline-Gap - Marker waeren in Resolve nur
+  ein Tooltip/Label im Timeline-Track, keine sichtbare Einblendung im Bild.
+  **Bugfix (erste Version zeigte den Titel nur als Timeline-Eintrag, aber
+  nicht im Bild):** Ein als Geschwister am gemeinsamen Timeline-`<gap>`
+  haengender `<title>` (gleiches Lane-Muster wie die Perspektiven-/
+  Director-Video-Spuren) wird von Resolve als eigener Clip im Track
+  angezeigt, aber offenbar nicht zuverlaessig ueber dem darunterliegenden
+  Video compositet. Die Referenzimplementierung
+  (`hermann-ndamen/resolve-captions-fcpxml`) verschachtelt Titel stattdessen
+  immer als Kind-Element DES Video-Clips, den sie ueberlagern sollen - das
+  ist jetzt uebernommen.
+- FCPXML-`<title>`-Elemente referenzieren das Apple-Motion-"Basic
+  Title"-Effekt-UID. **DaVinci Resolve erkennt dieses UID speziell und
+  bildet es auf seinen eigenen Text+-Generator ab**, obwohl das native
+  Apple-Motion-Template selbst in Resolve gar nicht existiert - verifiziert
+  anhand eines echten, oeffentlichen Projekts
+  (`hermann-ndamen/resolve-captions-fcpxml`), das genau diesen Mechanismus
+  fuer Resolve-Untertitel nutzt. Dadurch bleibt der Titel-Text in Resolve
+  **editierbar** (kein eingebranntes Bild).
+- Das `format`-Resource-Element bekommt zusaetzlich `colorSpace="1-1-1
+  (Rec. 709)"` (wie im Referenzprojekt) - fehlende Farbraum-Angabe war ein
+  weiterer moeglicher Grund, warum generierte Text+-Inhalte in Resolve
+  nicht sichtbar gerendert werden.
+- Positionierung ueber `<adjust-transform position="x y">` - "oben mittig"
+  = `x=0`, `y=42`. **Bugfix #2 (Titel nach Bugfix #1 immer noch nicht im
+  Bild sichtbar - Resolve-Inspector zeigte eine absurd grosse Y-Position wie
+  "8712.000"):** `<adjust-transform>`-`position`-Werte sind laut Apples
+  eigener FCPXML-Referenzdokumentation **NICHT in Pixeln**, sondern in
+  **Prozent der Original-Frame-Hoehe** angegeben (Beispiel aus der Apple-Doku:
+  bei 1080px Frame-Hoehe verschiebt `position="0 10"` um 108px = 10% von
+  1080). Der urspruengliche Code schrieb faelschlich einen Pixelwert
+  (`round(Bildhoehe * 0.42)`), der dann als "42 * Bildhoehe Prozent"
+  interpretiert wurde und den Titel weit ausserhalb des sichtbaren Bildes
+  platzierte (bei 1440px Quellhoehe z.B. exakt die vom Nutzer beobachteten
+  8712px: `round(1440*0.42)=605`, `605% von 1440px = 8712px`). Da die
+  Zielposition ohnehin "42% der Frame-Hoehe nach oben von der Bildmitte"
+  sein sollte, ist der korrekte Wert einfach die Konstante `42` - unabhaengig
+  von der tatsaechlichen Aufloesung, keine Multiplikation mit der Bildhoehe
+  noetig.
+- Jede Titel-`<text-style-def>` bekommt eine **eindeutige ID pro Segment**
+  (nicht wiederverwendet) - mehrere Titel mit identischer Style-ID koennten
+  sich beim Parsen gegenseitig stoeren.
+- **Inhalt (Verfeinerung):** Der Titel zeigt nicht nur die kurze
+  "Segment #001 - Perspektive"-Beschriftung, sondern den **kompletten
+  Entscheidungs-Log-Eintrag** dieses Segments (Zeitraum, Ausloeser-Klassen+
+  Gewichte, Peak-Score, naechstbeste Alternative, Ausnahmefaelle wie
+  Leerlauf/Death-Screen/Nichtverfuegbarkeit) - exakt dasselbe Format wie in
+  der `_decision_log.txt`, damit man beim Durchscrubben in Resolve nicht
+  staendig zwischen Video und Log-Datei wechseln muss. Die kurze
+  "Segment #001 - Perspektive"-Variante bleibt der FCPXML-`name` (Clip-Label
+  in der Timeline-Spur), der ausfuehrliche Text ist der tatsaechliche
+  Bild-Inhalt. Fuer den mehrzeiligen Log-Text wird links-ausgerichteter,
+  kleinerer Text (`fontSize=26`, `alignment=left`, Position `y=10` statt
+  `y=42`) verwendet, damit mehr Zeilen lesbar ins Bild passen - der kurze
+  Fallback (ohne `debug_segment_texts`) bleibt bei grosser, mittig-oben
+  zentrierter Schrift (`fontSize=48`, `alignment=center`, `y=42`).
+  Technisch: `coop_multicam._segment_explanation_lines()` baut die
+  Zeilen EINMAL und wird sowohl von `format_decision_log()` (Datei) als
+  auch von `build_debug_title_texts()` (Video-Overlay) verwendet, damit
+  beide garantiert denselben Inhalt zeigen.
+
+Technisch: `fcpxml_exporter.build_fcpxml_multicam(..., debug_segment_titles,
+debug_segment_texts)`, verdrahtet ueber `Config.coop_debug_segment_titles`,
+`coop_multicam.build_debug_title_texts()` und `export_coop_multicam_fcpxml()`.
+
+### 4.5 Weitere Brainstorming-Ideen (nicht priorisiert)
 
 - Killer- vs. Opfer-Perspektive bevorzugen (falls beide denselben Kill
   getrennt triggern)
@@ -317,11 +396,16 @@ Review-Queue, Auto-Train-Threshold).
   entsprechen die geschriebenen `offset`-Werte der angehaengten Clips
   direkt der absoluten Sequenz-Position (verifiziert anhand der
   OpenTimelineIO-FCPX-Referenzimplementierung, keine `<mc-clip>`-Nutzung
-  noetig). `app/cutter/coop_multicam.py` -
+  noetig). Optional (#25) bekommt **jeder Director-`asset-clip`** zusaetzlich
+  einen eigenen, als Kind-Element verschachtelten `<title>`-Debug-Clip
+  (lane="1" relativ zum jeweiligen Clip, nicht an den gemeinsamen Gap
+  gehaengt - siehe 4.4 fuer den Bugfix-Hintergrund). `app/cutter/coop_multicam.py` -
   `export_coop_multicam_fcpxml()`: verdrahtet `analyze_coop_match()` direkt
   mit `build_fcpxml_multicam()` und schreibt die Datei - sowie zusaetzlich
   `format_decision_log()` + `coop_director.explain_segments()`, die
-  `..._decision_log.txt` neben der `.fcpxml` schreiben (#21, siehe 4.2).
+  `..._decision_log.txt` neben der `.fcpxml` schreiben (#21, siehe 4.2), und
+  `build_debug_title_texts()`, das pro Segment denselben Entscheidungs-Log-
+  Text als Video-Overlay-Inhalt liefert (siehe 4.4).
 - ✅ `app/webui/` - eigene, **klar vom klassischen Single-Video-Workflow
   getrennte** COOP-Ansicht (Button "🎥 COOP Multicam Cutter" oben rechts
   oeffnet eine komplett separate `<main id="coopView">`, analog zu
@@ -339,11 +423,14 @@ Review-Queue, Auto-Train-Threshold).
   - Export-Panel startet `Core.start_coop_export()`
     (`/api/coop/export`) als Hintergrund-Thread (exakt dasselbe
     Busy/Progress/Log/Cancel-Muster wie beim bestehenden FCPXML-Export,
-    ueber dieselbe SSE-Verbindung `/api/events`).
+    ueber dieselbe SSE-Verbindung `/api/events`) - inkl. Checkbox
+    "🐞 Debug: Segment-Nummer ins Video einblenden" (#25, gilt nur fuer
+    diesen einen Lauf, keine Dauereinstellung - per `dataclasses.replace()`
+    auf einer Kopie der Config gesetzt).
 
 Tests: `tests/test_coop_sync.py`, `tests/test_coop_director.py`,
 `tests/test_coop_multicam.py`, `tests/test_fcpxml_multicam.py`,
-`tests/test_coop_audio_sync.py` (72 Tests,
+`tests/test_coop_audio_sync.py` (100 Tests,
 alle gemockt - keine echten Videos/YOLO-Modelle noetig). Die neuen
 WebUI-Routen (`/api/coop/save_settings`, `/api/coop/export`) wurden
 zusaetzlich live gegen den echten Flask-Server getestet (inkl. Schreiben/
@@ -355,7 +442,7 @@ Zuruecksetzen von `config/games.json`).
 
 Keine blockierenden offenen Fragen mehr (Drift-Korrektur, Export-Format und
 Coding-Reihenfolge sind in Abschnitt 4 entschieden). Nicht priorisierte
-Erweiterungsideen stehen weiterhin in Abschnitt 4.4 und werden bei Bedarf
+Erweiterungsideen stehen weiterhin in Abschnitt 4.5 und werden bei Bedarf
 spaeter aufgegriffen.
 
 **Bekannte Luecke in der UI (noch nicht umgesetzt):** Die in Entscheidung

@@ -234,6 +234,59 @@ def analyze_coop_match(
     }
 
 
+def _segment_explanation_lines(e: dict, name) -> list[str]:
+    """Baut die Text-Zeilen fuer EIN Segment (Header + Bullet-Punkte) - wird
+    sowohl fuer die `_decision_log.txt` (format_decision_log) als auch fuer
+    die Debug-Segment-Titel im Video (build_debug_title_texts) verwendet,
+    damit beide exakt dieselben Informationen zeigen."""
+    duration = e["global_end"] - e["global_start"]
+    start_str = fmt_time(e["global_start"]).split(" ")[0]
+    end_str = fmt_time(e["global_end"]).split(" ")[0]
+    lines = [
+        f"Segment #{e['index'] + 1:03d}  |  {start_str} -> {end_str}  ({duration:.1f}s)  "
+        f"-> {name(e['perspective'])}"
+    ]
+
+    if e["triggering_classes"]:
+        cls_str = ", ".join(
+            f"{c['class']} (Gewicht {c['weight']:g}, {c['count']}x)" for c in e["triggering_classes"]
+        )
+        lines.append(f"    - Ausloeser: {cls_str}")
+    else:
+        lines.append("    - Ausloeser: keine gewichteten Events erkannt")
+
+    lines.append(f"    - Peak-Score dieser Perspektive im Segment: {e['peak_score']:.1f}")
+    if e["runner_up"] is not None:
+        lines.append(
+            f"    - Naechstbeste Alternative am Segment-Start: {name(e['runner_up']['perspective'])} "
+            f"(Score {e['runner_up']['score']:.1f})"
+        )
+    else:
+        lines.append("    - Keine Alternative am Segment-Start verfuegbar")
+
+    if e["is_anchor_default"]:
+        lines.append("    - AUSNAHME: Leerlauf - Anker-Default (keine nennenswerte Aktion auf irgendeiner Perspektive)")
+    elif e["is_idle"]:
+        lines.append("    - AUSNAHME: Leerlauf (kein nennenswerter Score - Perspektive beibehalten statt unnoetig zu wechseln)")
+    if e["death_screen_on_chosen"]:
+        lines.append("    - AUSNAHME: trotz Death-Screen-Abwertung gezeigt (keine bessere Alternative verfuegbar)")
+    for p in e["death_screen_elsewhere"]:
+        lines.append(f"    - AUSNAHME: {name(p)} war in diesem Zeitraum durch Death-Screen abgewertet/gesperrt")
+    for p in e["unavailable_elsewhere"]:
+        lines.append(f"    - Hinweis: {name(p)} war in diesem Zeitraum (teilweise) nicht verfuegbar")
+
+    return lines
+
+
+def _build_explanations(analysis: dict, game, anchor_video: str, death_screen_cooldown_sec: float) -> list[dict]:
+    return explain_segments(
+        analysis["segments"], analysis["bin_times"], analysis["scores"], analysis["available"],
+        analysis["detections"], game.coop_event_weights, game.coop_death_screen_class,
+        death_screen_cooldown_sec=death_screen_cooldown_sec,
+        anchor_id=anchor_video,
+    )
+
+
 def format_decision_log(analysis: dict, game, anchor_video: str, death_screen_cooldown_sec: float,
                          labels: dict | None = None) -> str:
     """Baut das lesbare Entscheidungs-Log (Text), das neben der FCPXML
@@ -255,12 +308,7 @@ def format_decision_log(analysis: dict, game, anchor_video: str, death_screen_co
     def name(video_path: str) -> str:
         return labels.get(video_path) or Path(video_path).stem
 
-    explanations = explain_segments(
-        analysis["segments"], analysis["bin_times"], analysis["scores"], analysis["available"],
-        analysis["detections"], game.coop_event_weights, game.coop_death_screen_class,
-        death_screen_cooldown_sec=death_screen_cooldown_sec,
-        anchor_id=anchor_video,
-    )
+    explanations = _build_explanations(analysis, game, anchor_video, death_screen_cooldown_sec)
 
     lines = [
         "COOP-Multicam-Director - Entscheidungs-Log",
@@ -272,45 +320,27 @@ def format_decision_log(analysis: dict, game, anchor_video: str, death_screen_co
     ]
 
     for e in explanations:
-        duration = e["global_end"] - e["global_start"]
-        start_str = fmt_time(e["global_start"]).split(" ")[0]
-        end_str = fmt_time(e["global_end"]).split(" ")[0]
-        lines.append(
-            f"Segment #{e['index'] + 1:03d}  |  {start_str} -> {end_str}  ({duration:.1f}s)  "
-            f"-> {name(e['perspective'])}"
-        )
-
-        if e["triggering_classes"]:
-            cls_str = ", ".join(
-                f"{c['class']} (Gewicht {c['weight']:g}, {c['count']}x)" for c in e["triggering_classes"]
-            )
-            lines.append(f"    - Ausloeser: {cls_str}")
-        else:
-            lines.append("    - Ausloeser: keine gewichteten Events erkannt")
-
-        lines.append(f"    - Peak-Score dieser Perspektive im Segment: {e['peak_score']:.1f}")
-        if e["runner_up"] is not None:
-            lines.append(
-                f"    - Naechstbeste Alternative am Segment-Start: {name(e['runner_up']['perspective'])} "
-                f"(Score {e['runner_up']['score']:.1f})"
-            )
-        else:
-            lines.append("    - Keine Alternative am Segment-Start verfuegbar")
-
-        if e["is_anchor_default"]:
-            lines.append("    - AUSNAHME: Leerlauf - Anker-Default (keine nennenswerte Aktion auf irgendeiner Perspektive)")
-        elif e["is_idle"]:
-            lines.append("    - AUSNAHME: Leerlauf (kein nennenswerter Score - Perspektive beibehalten statt unnoetig zu wechseln)")
-        if e["death_screen_on_chosen"]:
-            lines.append("    - AUSNAHME: trotz Death-Screen-Abwertung gezeigt (keine bessere Alternative verfuegbar)")
-        for p in e["death_screen_elsewhere"]:
-            lines.append(f"    - AUSNAHME: {name(p)} war in diesem Zeitraum durch Death-Screen abgewertet/gesperrt")
-        for p in e["unavailable_elsewhere"]:
-            lines.append(f"    - Hinweis: {name(p)} war in diesem Zeitraum (teilweise) nicht verfuegbar")
-
+        lines.extend(_segment_explanation_lines(e, name))
         lines.append("")
 
     return "\n".join(lines)
+
+
+def build_debug_title_texts(analysis: dict, game, anchor_video: str, death_screen_cooldown_sec: float,
+                            labels: dict | None = None) -> list[str]:
+    """Baut pro Segment (gleiche Reihenfolge wie analysis["segments"]) den
+    kompletten Entscheidungs-Log-Text als EIN mehrzeiliger String - wird als
+    Debug-Segment-Titel ins Video eingeblendet (siehe
+    Config.coop_debug_segment_titles), damit beim Durchscrubben in Resolve
+    dieselben Infos sichtbar sind wie in der `_decision_log.txt`, ohne staendig
+    die Datei danebenlegen zu muessen."""
+    labels = labels or {}
+
+    def name(video_path: str) -> str:
+        return labels.get(video_path) or Path(video_path).stem
+
+    explanations = _build_explanations(analysis, game, anchor_video, death_screen_cooldown_sec)
+    return ["\n".join(_segment_explanation_lines(e, name)) for e in explanations]
 
 
 def export_coop_multicam_fcpxml(
@@ -353,12 +383,25 @@ def export_coop_multicam_fcpxml(
         for spec in perspectives
     ]
 
+    game = GAMES[game_name]
+    debug_segment_texts = None
+    if cfg.coop_debug_segment_titles:
+        # Volle Entscheidungs-Log-Zeilen pro Segment (Ausloeser, Peak-Score,
+        # Alternative, Ausnahmefaelle) - identischer Inhalt wie in der
+        # `_decision_log.txt`, damit der Debug-Titel im Video dieselben
+        # Infos zeigt statt nur "Segment #001 - Perspektive".
+        debug_segment_texts = build_debug_title_texts(
+            analysis, game, anchor_video, cfg.coop_death_screen_cooldown_sec, labels=labels,
+        )
+
     xml_text = build_fcpxml_multicam(
         perspectives=perspective_payload,
         segments=analysis["segments"],
         global_duration_sec=global_duration,
         fps_num=fps_num, fps_den=fps_den, width=width, height=height,
         project_name=project_name or Path(output_path).stem,
+        debug_segment_titles=cfg.coop_debug_segment_titles,
+        debug_segment_texts=debug_segment_texts,
     )
 
     os.makedirs(os.path.dirname(output_path) or ".", exist_ok=True)
@@ -366,7 +409,6 @@ def export_coop_multicam_fcpxml(
         f.write(xml_text)
 
     decision_log_path = output_path.rsplit(".", 1)[0] + "_decision_log.txt"
-    game = GAMES[game_name]
     decision_log_text = format_decision_log(
         analysis, game, anchor_video, cfg.coop_death_screen_cooldown_sec, labels=labels,
     )

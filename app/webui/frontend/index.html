@@ -191,6 +191,11 @@
       <label>Dateiname (ohne Endung, leer = automatisch)</label>
       <input type="text" id="coopOutputName" placeholder="z.B. Match gegen Team X">
     </div>
+    <div class="form-row">
+      <label class="radio-row" title="Blendet pro Segment 'Segment #001 - Perspektive' oben mittig als eigene, editierbare Titel-Spur ein - zum Abgleich mit dem Entscheidungs-Log">
+        <input type="checkbox" id="coopDebugSegmentTitles"> 🐞 Debug: Segment-Nummer ins Video einblenden
+      </label>
+    </div>
     <div class="panel-actions">
       <button id="coopExportBtn" class="btn btn-primary">🎬 FCPXML-Multicam-Timeline exportieren</button>
       <button id="coopCancelBtn" class="btn btn-danger" disabled>■ Abbrechen</button>

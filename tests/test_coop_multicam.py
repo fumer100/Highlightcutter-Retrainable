@@ -254,6 +254,59 @@ class ExportCoopMulticamFcpxmlTest(unittest.TestCase):
         self.assertIn("Spieler 2", log_text)
         self.assertIn("Kill (Gewicht 100", log_text)  # Ausloeser des Kill-Events auf p2
 
+    def test_debug_segment_titles_disabled_by_default(self):
+        perspectives = [PerspectiveSyncSpec(video_path="anchor.mp4"), PerspectiveSyncSpec(video_path="p2.mp4")]
+        cfg = Config(coop_bin_size_sec=1.0, coop_switch_penalty=1.0, coop_anchor_idle_bonus=0.0)
+        output_path = str(Path(self._tmpdir.name) / "nodebug.fcpxml")
+
+        cm.export_coop_multicam_fcpxml(perspectives, cfg, "CoopFcpxmlExport", output_path)
+
+        root = ET.fromstring(Path(output_path).read_text(encoding="utf-8"))
+        self.assertEqual(list(root.iter("title")), [])
+
+    def test_debug_segment_titles_enabled_via_config(self):
+        perspectives = [PerspectiveSyncSpec(video_path="anchor.mp4"), PerspectiveSyncSpec(video_path="p2.mp4")]
+        cfg = Config(coop_bin_size_sec=1.0, coop_switch_penalty=1.0, coop_anchor_idle_bonus=0.0,
+                     coop_debug_segment_titles=True)
+        output_path = str(Path(self._tmpdir.name) / "withdebug.fcpxml")
+
+        result = cm.export_coop_multicam_fcpxml(perspectives, cfg, "CoopFcpxmlExport", output_path)
+
+        root = ET.fromstring(Path(output_path).read_text(encoding="utf-8"))
+        titles = list(root.iter("title"))
+        self.assertEqual(len(titles), result["segment_count"])
+        # Die KURZE Beschriftung ("name") bleibt fuer die Timeline-Spur
+        # lesbar, der eigentliche TEXT-Inhalt zeigt den vollen
+        # Entscheidungs-Log-Eintrag (Ausloeser/Peak-Score/Alternative/
+        # Ausnahmefaelle) - siehe build_debug_title_texts().
+        self.assertTrue(titles[0].get("name").startswith("Segment #001"))
+        text_content = titles[0].find("./text/text-style").text
+        self.assertIn("Segment #001", text_content)
+        self.assertIn("Peak-Score dieser Perspektive im Segment", text_content)
+        self.assertTrue(text_content.startswith("Segment #001"))
+
+    def test_debug_title_text_matches_decision_log_entry(self):
+        perspectives = [PerspectiveSyncSpec(video_path="anchor.mp4"), PerspectiveSyncSpec(video_path="p2.mp4")]
+        cfg = Config(coop_bin_size_sec=1.0, coop_switch_penalty=1.0, coop_anchor_idle_bonus=0.0,
+                     coop_debug_segment_titles=True)
+        output_path = str(Path(self._tmpdir.name) / "withdebug2.fcpxml")
+
+        result = cm.export_coop_multicam_fcpxml(
+            perspectives, cfg, "CoopFcpxmlExport", output_path,
+            labels={"anchor.mp4": "Spieler 1", "p2.mp4": "Spieler 2"},
+        )
+
+        root = ET.fromstring(Path(output_path).read_text(encoding="utf-8"))
+        titles = list(root.iter("title"))
+        log_text = Path(result["decision_log_path"]).read_text(encoding="utf-8")
+        for title in titles:
+            text_content = title.find("./text/text-style").text
+            # Jede Zeile des Video-Overlays muss auch wortwoertlich in der
+            # _decision_log.txt vorkommen - beide werden aus denselben
+            # explain_segments()-Daten gebaut (_segment_explanation_lines).
+            for line in text_content.split("\n"):
+                self.assertIn(line, log_text)
+
     def test_decision_log_explains_death_screen_and_idle_exceptions(self):
         _register_game("CoopFcpxmlExportDeathScreen", coop_death_screen_class="Death Screen",
                         coop_event_weights={"Kill": 100.0})

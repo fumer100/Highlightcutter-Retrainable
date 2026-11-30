@@ -117,6 +117,116 @@ class BuildFcpxmlMulticamTest(unittest.TestCase):
         self.assertEqual(by_lane["1"][0].get("name"), "anchor")
         self.assertEqual(by_lane["2"][0].get("name"), "p2")
 
+    def test_no_debug_titles_by_default(self):
+        _, root = self._build()
+        self.assertEqual(list(root.iter("title")), [])
+        self.assertIsNone(root.find(".//effect"))
+
+    def test_debug_segment_titles_adds_one_title_nested_in_its_director_clip(self):
+        xml_text = build_fcpxml_multicam(
+            perspectives=self.perspectives, segments=self.segments, global_duration_sec=10.0,
+            fps_num=30, fps_den=1, width=1920, height=1080, project_name="Test Match",
+            debug_segment_titles=True,
+        )
+        root = _parse(xml_text)
+        titles = list(root.iter("title"))
+        self.assertEqual(len(titles), 2)
+        # lane="1" ist relativ zum jeweiligen Director-asset-clip (eine Lane
+        # darueber), NICHT relativ zur Gesamt-Timeline - der Titel ist als
+        # Kind-Element im Director-Clip verschachtelt (siehe Kommentar in
+        # build_fcpxml_multicam), damit Resolve ihn tatsaechlich ueber dem
+        # Video compositet statt ihn nur als leeren Timeline-Eintrag zu zeigen.
+        self.assertTrue(all(t.get("lane") == "1" for t in titles))
+        top_clips = _asset_clips_by_lane(root)["3"]
+        self.assertIs(top_clips[0].find("title"), titles[0])
+        self.assertIs(top_clips[1].find("title"), titles[1])
+        self.assertEqual(titles[0].get("name"), "Segment #001 - anchor")
+        self.assertEqual(titles[1].get("name"), "Segment #002 - p2")
+        # offset eines verschachtelten Clips ist relativ zum Koordinatensystem
+        # des Eltern-Clips geschrieben - das entspricht dessen eigenem "start"
+        # (lokaler Quellzeitpunkt), damit Titel und Clip exakt deckungsgleich
+        # beginnen/enden (siehe seg1/seg2 "start" in den Tests darueber).
+        self.assertEqual(titles[0].get("offset"), "0/1s")
+        self.assertEqual(titles[0].get("duration"), "4/1s")
+        self.assertEqual(titles[1].get("offset"), "6/1s")
+        self.assertEqual(titles[1].get("duration"), "6/1s")
+
+    def test_debug_segment_texts_override_the_short_label_as_title_content(self):
+        rich_texts = [
+            "Segment #001  |  00:00.00 -> 00:04.00  (4.0s)  -> anchor\n    - Ausloeser: keine gewichteten Events erkannt",
+            "Segment #002  |  00:04.00 -> 00:10.00  (6.0s)  -> p2\n    - Ausloeser: Kill (Gewicht 100, 1x)",
+        ]
+        xml_text = build_fcpxml_multicam(
+            perspectives=self.perspectives, segments=self.segments, global_duration_sec=10.0,
+            fps_num=30, fps_den=1, width=1920, height=1080, project_name="Test Match",
+            debug_segment_titles=True, debug_segment_texts=rich_texts,
+        )
+        root = _parse(xml_text)
+        titles = list(root.iter("title"))
+        self.assertEqual(len(titles), 2)
+        # Der kurze "name" (Timeline-Label) bleibt unveraendert, nur der
+        # eigentliche Text-Inhalt wird durch den mehrzeiligen Entscheidungs-
+        # Log-Text ersetzt.
+        self.assertEqual(titles[0].get("name"), "Segment #001 - anchor")
+        self.assertEqual(titles[0].find("./text/text-style").text, rich_texts[0])
+        self.assertEqual(titles[1].find("./text/text-style").text, rich_texts[1])
+
+    def test_debug_segment_texts_use_left_alignment_and_smaller_font(self):
+        rich_texts = ["line1\nline2", "line1\nline2"]
+        xml_text = build_fcpxml_multicam(
+            perspectives=self.perspectives, segments=self.segments, global_duration_sec=10.0,
+            fps_num=30, fps_den=1, width=1920, height=1080, project_name="Test Match",
+            debug_segment_titles=True, debug_segment_texts=rich_texts,
+        )
+        root = _parse(xml_text)
+        for title in root.iter("title"):
+            style = title.find("text-style-def/text-style")
+            self.assertEqual(style.get("alignment"), "left")
+            self.assertLess(int(style.get("fontSize")), 48)  # kleiner als der Kurzlabel-Fallback
+
+    def test_debug_segment_titles_positioned_top_center(self):
+        xml_text = build_fcpxml_multicam(
+            perspectives=self.perspectives, segments=self.segments, global_duration_sec=10.0,
+            fps_num=30, fps_den=1, width=1920, height=1080, project_name="Test Match",
+            debug_segment_titles=True,
+        )
+        root = _parse(xml_text)
+        for title in root.iter("title"):
+            position = title.find("adjust-transform").get("position")
+            x, y = position.split()
+            self.assertEqual(x, "0")  # horizontal zentriert
+            y_val = int(y)
+            # adjust-transform "position" ist laut Apple-FCPXML-Referenz in PROZENT
+            # der Frame-Hoehe angegeben, nicht in Pixeln (position="0 10" verschiebt bei
+            # 1080px Hoehe um 108px). 0 < y <= 50 ist daher der einzig sinnvolle Bereich
+            # (50 = oberer Bildrand); ein Pixelwert wie "454" waere ein Regressions-Bug
+            # (siehe Vorfall: Titel wurde durch genau diesen Fehler unsichtbar/weit
+            # ausserhalb des Bildes platziert).
+            self.assertGreater(y_val, 0)
+            self.assertLessEqual(y_val, 50)
+
+    def test_debug_segment_titles_add_resolve_compatible_basic_title_effect(self):
+        xml_text = build_fcpxml_multicam(
+            perspectives=self.perspectives, segments=self.segments, global_duration_sec=10.0,
+            fps_num=30, fps_den=1, width=1920, height=1080, project_name="Test Match",
+            debug_segment_titles=True,
+        )
+        root = _parse(xml_text)
+        effect = root.find(".//effect")
+        self.assertIsNotNone(effect)
+        self.assertEqual(effect.get("name"), "Basic Title")
+        self.assertIn("Basic Title.moti", effect.get("uid"))
+
+    def test_debug_segment_titles_use_unique_style_ids(self):
+        xml_text = build_fcpxml_multicam(
+            perspectives=self.perspectives, segments=self.segments, global_duration_sec=10.0,
+            fps_num=30, fps_den=1, width=1920, height=1080, project_name="Test Match",
+            debug_segment_titles=True,
+        )
+        root = _parse(xml_text)
+        style_ids = [sd.get("id") for sd in root.iter("text-style-def")]
+        self.assertEqual(len(style_ids), len(set(style_ids)))  # keine doppelten IDs
+
 
 if __name__ == "__main__":
     unittest.main()

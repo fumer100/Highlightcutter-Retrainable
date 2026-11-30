@@ -1933,6 +1933,7 @@ function bindCoopEvents() {
     const res = await apiPost("/api/coop/export", {
       perspectives: perspectives.map((p) => ({ path: p.path, syncMode: p.syncMode, manualValue: p.manualValue })),
       outputName: document.getElementById("coopOutputName").value.trim(),
+      debugSegmentTitles: document.getElementById("coopDebugSegmentTitles").checked,
     });
     if (!res.ok) { setBusy(false); showToast(res.error, "error"); }
     else showToast("COOP-Export gestartet.", "success");
