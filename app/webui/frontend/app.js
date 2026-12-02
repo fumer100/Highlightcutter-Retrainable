@@ -8,6 +8,7 @@ const state = {
   games: [],
   currentGame: null,
   classes: [],
+  modelPath: null,
   videos: [],
   reviewImages: [],
   reviewIndex: 0,
@@ -78,6 +79,7 @@ function applyState(s) {
   state.games = s.games;
   state.currentGame = s.currentGame;
   state.classes = s.classes;
+  state.modelPath = s.modelPath;
   state.hasModel = s.hasModel !== false;
   state.datasetStats = s.datasetStats || {};
   state.firstModelMinLabeled = s.firstModelMinLabeled || 20;
@@ -352,7 +354,8 @@ function bindEvents() {
       videoPath,
       confidence: parseFloat(document.getElementById("testConfidence").value),
       sampleEveryN: parseInt(document.getElementById("testEveryN").value, 10),
-      maxMinutes: parseFloat(document.getElementById("testMaxMinutes").value) || 0,
+      startMinute: parseFloat(document.getElementById("testStartMinute").value) || 0,
+      endMinute: parseFloat(document.getElementById("testEndMinute").value) || 0,
     });
     if (res.ok) closeTestModelModal();
     else { setBusy(false); showToast(res.error, "error"); }
@@ -369,9 +372,10 @@ function bindEvents() {
   document.getElementById("trainBtn").addEventListener("click", openTrainOverview);
   document.getElementById("trainOverviewCancelBtn").addEventListener("click", closeTrainOverview);
   document.getElementById("trainOverviewStartBtn").addEventListener("click", async () => {
+    const fromScratch = document.getElementById("trainFromScratch").checked;
     closeTrainOverview();
     setBusy(true);
-    const res = await apiPost("/api/run_training");
+    const res = await apiPost("/api/run_training", { fromScratch });
     if (!res.ok) { setBusy(false); showToast(res.error, "error"); }
   });
 
@@ -611,6 +615,7 @@ async function openTrainOverview() {
   hintEl.classList.toggle("hidden", !hints.length);
 
   document.getElementById("trainOverviewStartBtn").disabled = !!o.problem;
+  document.getElementById("trainFromScratch").checked = false;
   document.getElementById("trainOverviewModal").classList.remove("hidden");
 }
 
@@ -638,8 +643,11 @@ function showTestForm() {
 
 function onModelTestResult(r) {
   const pct = (a, b) => (b ? ((a / b) * 100).toFixed(0) : "0");
+  const rangeText = (r.startMinute > 0 || r.endMinute > 0)
+    ? `Getesteter Bereich: ${r.startMinute.toFixed(1)} - ${r.endMinute.toFixed(1)} min\n` : "";
   document.getElementById("testResultSummary").textContent =
     `Spiel: ${r.game}\n` +
+    rangeText +
     `Geprüfte Frames: ${r.framesChecked} (jeder ${r.sampleEveryN}., Mindest-Konfidenz ${r.confidence})\n` +
     `Frames mit Erkennung: ${r.framesWithDetection} (${pct(r.framesWithDetection, r.framesChecked)} %)\n` +
     `Erkennungen gesamt: ${r.detections}, Ø Konfidenz: ${r.avgConfidence.toFixed(2)}\n` +
@@ -1105,6 +1113,11 @@ const dataset = {
   editing: false, img: null, meta: null, busy: false,
 };
 
+const DATASET_SPLIT_LABELS = { train: "Train", val: "Val", golden: "Golden" };
+function splitLabel(split) {
+  return DATASET_SPLIT_LABELS[split] ?? split;
+}
+
 function datasetViewVisible() {
   return !document.getElementById("datasetView").classList.contains("hidden");
 }
@@ -1115,7 +1128,7 @@ function datasetEditing() {
 
 function updateDatasetBadge() {
   const st = state.datasetStats || {};
-  const total = (st.train ?? 0) + (st.val ?? 0);
+  const total = (st.train ?? 0) + (st.val ?? 0) + (st.golden ?? 0);
   document.getElementById("datasetBtn").textContent = `🗂 Dataset (${total})`;
 }
 
@@ -1166,7 +1179,7 @@ async function openDataset() {
 }
 
 function renderDatasetLegend() {
-  const counts = { train: 0, val: 0 };
+  const counts = { train: 0, val: 0, golden: 0 };
   dataset.all.forEach((it) => { counts[it.split] += 1; });
   const box = document.getElementById("datasetLegend");
   box.innerHTML = "";
@@ -1182,6 +1195,7 @@ function renderDatasetLegend() {
   };
   addChip("Train", `${counts.train} Bilder`, "#3a4256");
   addChip("Val", `${counts.val} Bilder`, "#3a4256");
+  addChip("Golden", `${counts.golden} Bilder`, "#3a4256");
   const ids = new Set(dataset.classes.map((_, i) => String(i)));
   Object.keys(dataset.boxesPerClass).forEach((k) => ids.add(k));
   [...ids].sort((a, b) => Number(a) - Number(b)).forEach((k) => {
@@ -1309,7 +1323,7 @@ function updateDatasetInfo() {
   const entry = dataset.items[dataset.index];
   if (!entry) return;
   const n = state.reviewBoxes.length;
-  const lines = [`${entry.id}  ·  ${entry.split === "train" ? "Train" : "Val"}  ·  ${n} ${n === 1 ? "Box" : "Boxen"}`];
+  const lines = [`${entry.id}  ·  ${splitLabel(entry.split)}  ·  ${n} ${n === 1 ? "Box" : "Boxen"}`];
   const m = dataset.meta;
   if (m) {
     const parts = [];
@@ -1360,7 +1374,7 @@ async function saveDatasetLabels() {
 async function deleteDatasetImage() {
   const entry = dataset.items[dataset.index];
   if (!entry || dataset.busy) return;
-  if (!confirm(`Bild ${entry.id} aus dem Dataset entfernen?\n\nEs wird samt Label in den Ordner „discarded“ verschoben (nicht endgültig gelöscht).`)) return;
+  if (!confirm(`Bild ${entry.id} (${splitLabel(entry.split)}) aus dem Dataset entfernen?\n\nEs wird samt Label in den Ordner „discarded“ verschoben (nicht endgültig gelöscht).`)) return;
   dataset.busy = true;
   try {
     const res = await apiPost(`/api/dataset/delete/${entry.split}/${encodeURIComponent(entry.id)}`);

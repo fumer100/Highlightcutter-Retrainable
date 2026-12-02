@@ -7,6 +7,10 @@ from ultralytics import YOLO
 from app.dataset.dataset_manager import DatasetManager
 from app.training import evaluation
 
+# Die Frames sind 2560x1440: bei 640 schrumpft HUD-Text auf ca. 22-33 px Hoehe. Der Wert wird im
+# Checkpoint gespeichert; Inferenz (predict) und Bewertung uebernehmen ihn automatisch daraus.
+TRAIN_IMGSZ = 1280
+
 
 class Trainer:
 
@@ -40,18 +44,22 @@ class Trainer:
     # MAIN TRAIN FUNCTION
     # -------------------------
 
-    def train(self, epochs: int = 20, img_size: int = 640, cancel_event=None):
+    def train(self, epochs: int = 20, img_size: int = TRAIN_IMGSZ, cancel_event=None, from_scratch: bool = False):
 
-        print("🚀 Training gestartet...")
+        print("🚀 Training gestartet..." if not from_scratch else "🚀 Training gestartet (von Grund auf neu)...")
 
         self.last_evaluation = None
 
         dataset_yaml = self._create_dataset_yaml()
 
-        if self.model_path.exists():
+        if self.model_path.exists() and not from_scratch:
             model = YOLO(self.model_path)
         else:
-            print(f"[Training] Erstes Modell: starte von {self.base_weights}")
+            if from_scratch and self.model_path.exists():
+                print(f"[Training] Von Grund auf neu: ignoriere {self.model_path}, starte von {self.base_weights} "
+                      "(nutzt weiterhin den KOMPLETTEN aktuellen Datensatz, nicht nur die neuen Bilder).")
+            else:
+                print(f"[Training] Erstes Modell: starte von {self.base_weights}")
             model = YOLO(self.base_weights)
 
         def stop_if_cancelled(_trainer):
@@ -108,7 +116,10 @@ class Trainer:
                       "(kein Vergleich mit dem bisherigen Modell, es kennt die Golden-Bilder aus dem Training).")
             elif self.model_path.exists():
                 try:
-                    baseline = evaluation.evaluate_weights(self.model_path, data_yaml, img_size, device)
+                    # Bisheriges Modell mit SEINER eigenen Trainingsaufloesung (kann kleiner sein, z.B. 640),
+                    # sonst wuerde ein Aufloesungswechsel das alte Modell kuenstlich schlechter aussehen lassen
+                    baseline = evaluation.evaluate_weights(
+                        self.model_path, data_yaml, evaluation.NATIVE_IMGSZ, device)
                 except Exception as e:
                     print(f"[Bewertung] Bisheriges Modell nicht bewertbar ({e}) - kein Vergleich.")
         except Exception as e:

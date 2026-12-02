@@ -406,7 +406,7 @@ class Api:
             dm = self._dm()
             trainer = Trainer(dm, model_path=str(dm.game.model_path))
             self._call_js("onStatus", "Training laeuft...")
-            trainer.train(epochs=30, img_size=640)
+            trainer.train(epochs=30)
             self._call_js("onStatus", "Training fertig")
             evaluation = trainer.last_evaluation
             if evaluation is not None and not evaluation["accepted"]:

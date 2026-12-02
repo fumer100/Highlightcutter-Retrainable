@@ -675,7 +675,7 @@ class HighlightCutterGUI:
             dm = self._get_dataset_manager()
             trainer = Trainer(dm, model_path=str(dm.game.model_path))
             self.status.set("Training laeuft...")
-            trainer.train(epochs=30, img_size=640)
+            trainer.train(epochs=30)
             self.status.set("Training fertig")
             evaluation = trainer.last_evaluation
             if evaluation is not None and not evaluation["accepted"]:

@@ -1228,7 +1228,7 @@ class Core:
             return {"ok": False, "error": "Kein Spiel ausgewaehlt."}
         return {"ok": True, **build_training_overview(self._dm(), FIRST_MODEL_MIN_LABELED)}
 
-    def run_training(self):
+    def run_training(self, from_scratch: bool = False):
         if self.cancel_event is not None:
             return {"ok": False, "error": "Es laeuft bereits ein Vorgang."}
 
@@ -1247,10 +1247,12 @@ class Core:
                 }
 
         self.cancel_event = threading.Event()
-        threading.Thread(target=self._train_worker, args=(self.cancel_event, first_model), daemon=True).start()
+        threading.Thread(
+            target=self._train_worker, args=(self.cancel_event, first_model, bool(from_scratch)), daemon=True,
+        ).start()
         return {"ok": True}
 
-    def _train_worker(self, cancel_event, first_model=False):
+    def _train_worker(self, cancel_event, first_model=False, from_scratch: bool = False):
         real_stdout = sys.stdout
         sys.stdout = _LogStream(self)
         self._push("busy", True)
@@ -1263,11 +1265,16 @@ class Core:
                 model_path=str(dm.game.model_path),
                 base_weights=str(base_weights) if base_weights.is_file() else "yolo26n.pt",
             )
-            self._push("status", "Erstes Modell wird trainiert..." if first_model else "Training laeuft...")
-            epochs = 60 if first_model else 30
+            if from_scratch:
+                self._push("status", "Training laeuft (von Grund auf neu, kompletter Datensatz)...")
+            else:
+                self._push("status", "Erstes Modell wird trainiert..." if first_model else "Training laeuft...")
+            # Von Grund auf neu braucht wie das erste Modell mehr Epochen, da nicht von einem
+            # bereits eingespielten Checkpoint fein-abgestimmt wird, sondern komplett neu gelernt wird.
+            epochs = 60 if (first_model or from_scratch) else 30
             # Datenstand VOR dem Training merken: genau damit wird trainiert
             snapshot = compute_dataset_snapshot(dm)
-            trainer.train(epochs=epochs, img_size=640, cancel_event=cancel_event)
+            trainer.train(epochs=epochs, cancel_event=cancel_event, from_scratch=from_scratch)
             evaluation = trainer.last_evaluation
             append_history(dm.game.model_path, snapshot, epochs, first_model, evaluation)
             accepted = evaluation is None or evaluation["accepted"]
@@ -1301,7 +1308,8 @@ class Core:
             self.cancel_event = None
             self._push("busy", False)
 
-    def test_model(self, video_path: str, confidence: float, sample_every_n: int, max_minutes: float):
+    def test_model(self, video_path: str, confidence: float, sample_every_n: int,
+                   start_minute: float = 0.0, end_minute: float = 0.0):
         if not video_path or not Path(video_path).is_file():
             return {"ok": False, "error": "Bitte ein gueltiges Testvideo auswaehlen."}
         if self.cancel_event is not None:
@@ -1311,21 +1319,24 @@ class Core:
         try:
             confidence = float(confidence)
             sample_every_n = int(sample_every_n)
-            max_minutes = float(max_minutes or 0)
+            start_minute = float(start_minute or 0)
+            end_minute = float(end_minute or 0)
         except (TypeError, ValueError):
             return {"ok": False, "error": "Ungueltige Test-Einstellungen."}
-        if not 0 < confidence < 1 or sample_every_n < 1 or max_minutes < 0:
+        if not 0 < confidence < 1 or sample_every_n < 1 or start_minute < 0 or end_minute < 0:
             return {"ok": False, "error": "Konfidenz muss zwischen 0 und 1 liegen, 'jeder N-te Frame' >= 1."}
+        if end_minute and end_minute <= start_minute:
+            return {"ok": False, "error": "Die 'Bis Minute'-Angabe muss hinter der 'Ab Minute'-Angabe liegen."}
 
         self.cancel_event = threading.Event()
         threading.Thread(
             target=self._test_model_worker,
-            args=(video_path, confidence, sample_every_n, max_minutes, self.cancel_event),
+            args=(video_path, confidence, sample_every_n, start_minute, end_minute, self.cancel_event),
             daemon=True,
         ).start()
         return {"ok": True}
 
-    def _test_model_worker(self, video_path, confidence, sample_every_n, max_minutes, cancel_event):
+    def _test_model_worker(self, video_path, confidence, sample_every_n, start_minute, end_minute, cancel_event):
         real_stdout = sys.stdout
         sys.stdout = _LogStream(self)
         self._push("busy", True)
@@ -1342,7 +1353,8 @@ class Core:
                 output_path=output_path,
                 confidence=confidence,
                 sample_every_n=sample_every_n,
-                max_minutes=max_minutes,
+                start_minute=start_minute,
+                end_minute=end_minute,
                 progress_callback=lambda phase, pct: self._push("progress", {"phase": phase, "percent": pct}),
                 cancel_event=cancel_event,
             )
@@ -1502,10 +1514,10 @@ class Core:
         return path if path.is_file() else None
 
     # ------------------------------------------------------------
-    # Dataset-Ansicht: train/val-Bilder samt Labels (lesen, Boxen bearbeiten, Bild loeschen)
+    # Dataset-Ansicht: train/val/golden-Bilder samt Labels (lesen, Boxen bearbeiten, Bild loeschen)
     # ------------------------------------------------------------
 
-    _DATASET_SPLITS = ("train", "val")
+    _DATASET_SPLITS = ("train", "val", "golden")
 
     @staticmethod
     def _read_label_boxes(label_file: Path) -> list:
@@ -1533,6 +1545,8 @@ class Core:
             return dm.train_images, dm.train_labels
         if split == "val":
             return dm.val_images, dm.val_labels
+        if split == "golden":
+            return dm.golden_images, dm.golden_labels
         return None, None
 
     def dataset_list(self):
@@ -1541,7 +1555,7 @@ class Core:
         dm = self._dm()
         items = []
         per_class: dict[int, int] = {}
-        counts = {"train": 0, "val": 0}
+        counts = {"train": 0, "val": 0, "golden": 0}
         for split in self._DATASET_SPLITS:
             img_dir, lbl_dir = self._dataset_dirs(split)
             for img in img_dir.glob("*.jpg"):
@@ -1851,7 +1865,8 @@ def api_timeline_names():
 def api_test_model():
     d = request.get_json(force=True)
     return jsonify(core.test_model(
-        d.get("videoPath"), d.get("confidence", 0.4), d.get("sampleEveryN", 10), d.get("maxMinutes", 0)
+        d.get("videoPath"), d.get("confidence", 0.4), d.get("sampleEveryN", 10),
+        d.get("startMinute", 0), d.get("endMinute", 0),
     ))
 
 
@@ -1875,7 +1890,8 @@ def api_training_overview():
 
 @app.route("/api/run_training", methods=["POST"])
 def api_run_training():
-    return jsonify(core.run_training())
+    data = request.get_json(silent=True) or {}
+    return jsonify(core.run_training(from_scratch=bool(data.get("fromScratch", False))))
 
 
 @app.route("/api/cancel", methods=["POST"])

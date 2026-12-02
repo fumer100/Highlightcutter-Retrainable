@@ -197,6 +197,16 @@ class DecideTest(unittest.TestCase):
         ok, _ = evaluation.decide(self.metrics(0.1, {"kill": 0.1}), base, {})
         self.assertTrue(ok)
 
+    def test_class_change_still_catches_common_class_regression(self):
+        # Reale Faelle: eine neue Klasse wird ergaenzt, aber eine BESTEHENDE Klasse bricht ein.
+        # Die Gesamt-mAP50 ist wegen der neuen Klasse nicht vergleichbar, der Pro-Klasse-Check
+        # fuer die gemeinsame Klasse "kill" muss trotzdem greifen.
+        base = self.metrics(0.9, {"kill": 0.9}, names=("kill",))
+        cand = self.metrics(0.5, {"kill": 0.3, "rare": 0.9}, names=("kill", "rare"))
+        ok, reason = evaluation.decide(cand, base, {"kill": 50, "rare": 50})
+        self.assertFalse(ok)
+        self.assertIn("kill", reason)
+
 
 if __name__ == "__main__":
     unittest.main()

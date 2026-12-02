@@ -38,7 +38,8 @@
         "Getting Revived Progress",
         "Stealing",
         "Steal Finished",
-        "Revive"
+        "Revive",
+        "Death"
       ],
       "event_classes": [
         "Kill",
@@ -51,7 +52,8 @@
         "Getting Revived Progress",
         "Stealing",
         "Steal Finished",
-        "Revive"
+        "Revive",
+        "Death"
       ],
       "adaptive_thresholds": true,
       "coop_sync_class": null,

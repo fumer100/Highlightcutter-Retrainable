@@ -20,7 +20,7 @@ import time
 
 import numpy as np
 
-PROBE_WIDTH = 640  # Breite der verkleinerten Frames bei GPU/Hybrid (YOLO arbeitet ohnehin mit ~640 px)
+PROBE_WIDTH = 640  # Standard-Breite der verkleinerten Frames bei GPU/Hybrid; collect_events nimmt die imgsz des Modells
 BATCH_SIZE = 16
 DECODE_MODES = ("cpu", "hybrid", "gpu")
 # bicubic liefert auf der GPU die Erkennung, die der bisherigen (CPU, volle Aufloesung) am naechsten kommt:
@@ -79,8 +79,16 @@ def _even(value: float) -> int:
     return max(2, int(round(value / 2)) * 2)
 
 
-def _out_size(info: dict) -> tuple[int, int]:
-    out_w = _even(PROBE_WIDTH if info["width"] > PROBE_WIDTH else info["width"])
+def model_imgsz(model) -> int:
+    """Trainingsaufloesung des Modells (YOLO skaliert beim Erkennen auf genau diese Breite)."""
+    try:
+        return int(model.overrides.get("imgsz", PROBE_WIDTH))
+    except (AttributeError, TypeError, ValueError):
+        return PROBE_WIDTH
+
+
+def _out_size(info: dict, probe_width: int = PROBE_WIDTH) -> tuple[int, int]:
+    out_w = _even(probe_width if info["width"] > probe_width else info["width"])
     return out_w, _even(info["height"] * out_w / info["width"])
 
 
@@ -95,14 +103,14 @@ def _gpu_input_args() -> list[str]:
     return ["-threads", "1", "-hwaccel", "cuda", "-hwaccel_output_format", "cuda"]
 
 
-def gpu_decode_check(video_path: str, info: dict | None = None) -> tuple[bool, str]:
+def gpu_decode_check(video_path: str, info: dict | None = None, probe_width: int = PROBE_WIDTH) -> tuple[bool, str]:
     """
     Prueft mit einem 1-Sekunden-Test, ob dieses Video samt Verkleinern auf der GPU verarbeitet werden kann.
     Gibt (True, "ok") oder (False, Grund) zurueck.
     """
     try:
         info = info or probe_video(video_path)
-        out_w, out_h = _out_size(info)
+        out_w, out_h = _out_size(info, probe_width)
     except Exception as e:
         return False, f"Video konnte nicht gelesen werden ({e})"
     cmd = ["ffmpeg", "-hide_banner", "-v", "error"] + _gpu_input_args() + [
@@ -323,6 +331,7 @@ def scan_parallel(
     progress_callback=None,
     cancel_event=None,
     log=print,
+    probe_width: int = PROBE_WIDTH,
 ) -> dict:
     """
     Verteilt die Abschnitte auf GPU- und/oder CPU-Dekodierer. Ein einzelner Verbraucher fuehrt YOLO aus.
@@ -330,7 +339,7 @@ def scan_parallel(
     """
     import cv2
 
-    out_w, out_h = _out_size(info)
+    out_w, out_h = _out_size(info, probe_width)
 
     pending = collections.deque(enumerate(windows))
     pending_lock = threading.Lock()
@@ -483,17 +492,19 @@ def collect_events(
     if duration <= 0:
         raise RuntimeError(f"Videolaenge konnte nicht bestimmt werden: {video_path}")
 
+    model = YOLO(model_path).to("cuda" if torch.cuda.is_available() else "cpu")
+    probe_width = model_imgsz(model)
+
     gpu_ok, gpu_note = False, ""
     used_mode = "cpu"
     if decode_mode != "cpu":
         info = probe_video(video_path)
-        gpu_ok, gpu_note = gpu_decode_check(video_path, info)
+        gpu_ok, gpu_note = gpu_decode_check(video_path, info, probe_width)
         if not gpu_ok:
             log(f"[ML] GPU-Dekodierung nicht verfuegbar, nutze CPU: {gpu_note}")
         else:
             used_mode = decode_mode
 
-    model = YOLO(model_path).to("cuda" if torch.cuda.is_available() else "cpu")
     chunks = make_chunks(duration, chunk_sec)
     stop = (lambda ev: count_groups(list(ev), group_gap_sec) >= need_groups) if need_groups else None
 
@@ -504,7 +515,7 @@ def collect_events(
     else:
         result = scan_parallel(video_path, model, chunks, conf, info, True, used_mode == "hybrid",
                                target_classes, every_n, stop_check=stop, progress_callback=progress_callback,
-                               cancel_event=cancel_event, log=log)
+                               cancel_event=cancel_event, log=log, probe_width=probe_width)
     result.update({
         "duration": duration,
         "chunks_total": len(chunks),

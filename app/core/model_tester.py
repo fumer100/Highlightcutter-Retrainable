@@ -20,13 +20,18 @@ def test_model_on_video(
     output_path: str,
     confidence: float = 0.4,
     sample_every_n: int = 10,
-    max_minutes: float = 0.0,
+    start_minute: float = 0.0,
+    end_minute: float = 0.0,
     progress_callback=None,
     cancel_event=None,
 ) -> dict:
     """
     Prueft jeden N-ten Frame mit dem Modell, zeichnet alle Erkennungen (Klasse + Konfidenz)
     ein und schreibt daraus ein Video. Gibt Statistiken pro Klasse und Konfidenz zurueck.
+
+    start_minute/end_minute: Testbereich als ABSOLUTE Video-Minuten (nicht Dauer) - start_minute=0
+    ist der Videobeginn, end_minute<=0 bedeutet "bis zum Videoende". Damit laesst sich z.B. gezielt
+    Minute 10 bis 15 statt immer der Videoanfang testen.
     """
     sample_every_n = max(1, int(sample_every_n))
     device = "cuda" if torch.cuda.is_available() else "cpu"
@@ -40,9 +45,15 @@ def test_model_on_video(
     width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
     height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
     total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT)) or 1
-    if max_minutes and max_minutes > 0:
-        total_frames = min(total_frames, int(max_minutes * 60 * fps))
-    total_samples = max(1, total_frames // sample_every_n)
+
+    start_frame = max(0, min(total_frames - 1, int(max(0.0, start_minute) * 60 * fps)))
+    end_frame = total_frames if not end_minute or end_minute <= 0 else min(total_frames, int(end_minute * 60 * fps))
+    if end_frame <= start_frame:
+        cap.release()
+        raise RuntimeError("Start-Minute muss vor der End-Minute liegen (bzw. innerhalb der Videolaenge).")
+    if start_frame > 0:
+        cap.set(cv2.CAP_PROP_POS_FRAMES, start_frame)
+    total_samples = max(1, (end_frame - start_frame) // sample_every_n)
 
     Path(output_path).parent.mkdir(parents=True, exist_ok=True)
     out = cv2.VideoWriter(output_path, cv2.VideoWriter_fourcc(*"mp4v"), max(1.0, fps / sample_every_n), (width, height))
@@ -110,18 +121,19 @@ def test_model_on_video(
             out.write(frame)
 
     print(f"[Modelltest] Video: {Path(video_path).name} ({width}x{height} @ {fps:.1f} fps)")
-    print(f"[Modelltest] Pruefe jeden {sample_every_n}. Frame, Mindest-Konfidenz {confidence:.2f}")
+    print(f"[Modelltest] Pruefe jeden {sample_every_n}. Frame, Mindest-Konfidenz {confidence:.2f}, "
+          f"Bereich {start_frame / fps:.1f}s - {end_frame / fps:.1f}s")
 
     try:
         batch = []
-        frame_idx = 0
-        while frame_idx < total_frames:
+        frame_idx = start_frame
+        while frame_idx < end_frame:
             if cancel_event is not None and cancel_event.is_set():
                 raise RuntimeError("Vorgang abgebrochen.")
             ok, frame = cap.read()
             if not ok:
                 break
-            if frame_idx % sample_every_n == 0:
+            if (frame_idx - start_frame) % sample_every_n == 0:
                 batch.append((frame_idx, frame))
                 if len(batch) >= BATCH_SIZE:
                     process_batch(batch)
@@ -151,4 +163,6 @@ def test_model_on_video(
         "firstTimes": first_times,
         "confidence": confidence,
         "sampleEveryN": sample_every_n,
+        "startMinute": start_frame / fps / 60,
+        "endMinute": end_frame / fps / 60,
     }

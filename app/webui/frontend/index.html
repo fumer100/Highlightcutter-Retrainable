@@ -247,9 +247,10 @@
     <div class="dataset-filters">
       <label>Datensatz
         <select id="datasetSplit">
-          <option value="all">Train + Val</option>
+          <option value="all">Train + Val + Golden</option>
           <option value="train">nur Train</option>
           <option value="val">nur Val</option>
+          <option value="golden">nur Golden</option>
         </select>
       </label>
       <label>Klasse
@@ -366,8 +367,13 @@
       </div>
 
       <div class="form-row">
-        <label>Nur die ersten X Minuten (0 = ganzes Video)</label>
-        <input type="text" id="testMaxMinutes" value="0">
+        <label>Ab Minute (0 = Videobeginn)</label>
+        <input type="text" id="testStartMinute" value="0">
+      </div>
+
+      <div class="form-row">
+        <label>Bis Minute (0 = bis Videoende)</label>
+        <input type="text" id="testEndMinute" value="0">
       </div>
 
       <div class="modal-actions">
@@ -437,6 +443,11 @@
       <tbody id="trainOverviewRows"></tbody>
     </table>
     <div class="form-row info-row" id="trainOverviewHint"></div>
+    <div class="form-row">
+      <label class="radio-row" title="Ignoriert das bisherige Modell als Startpunkt und trainiert komplett neu von den Basisgewichten aus - nutzt trotzdem den gesamten aktuellen Datensatz (nicht nur neu gelabelte Bilder). Sinnvoll, falls wiederholtes Weitertrainieren eine Klasse verschlechtert hat.">
+        <input type="checkbox" id="trainFromScratch"> 🔄 Von Grund auf neu trainieren (nicht vom aktuellen Modell fortsetzen)
+      </label>
+    </div>
     <div class="modal-actions">
       <button id="trainOverviewStartBtn" class="btn btn-primary">Training starten</button>
       <button id="trainOverviewCancelBtn" class="btn btn-outline">Abbrechen</button>
