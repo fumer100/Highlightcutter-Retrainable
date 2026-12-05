@@ -36,7 +36,8 @@ if root_path not in sys.path:
     sys.path.insert(0, root_path)
 
 from app.cutter.highlight_cutter_pointbased import (
-    Config, export_fcpxml_timeline, preload_yolo_events, process_video,
+    Config, analyze_fcpxml_source, export_fcpxml_timeline, preload_yolo_events, probe_video_format,
+    process_video, write_combined_fcpxml_timeline,
 )
 from app.cutter.coop_sync import PerspectiveSyncSpec
 from app.cutter.coop_multicam import export_coop_multicam_fcpxml
@@ -46,7 +47,8 @@ from app.core.pipeline_controller import (
 from app.core.bootstrap import BOOTSTRAP_FRAME_TARGET, FIRST_MODEL_MIN_LABELED, extract_bootstrap_frames
 from app.core.adaptive_thresholds import resolve_ml_params
 from app.core.fast_scan import collect_events
-from app.export.naming import build_timeline_stems, resolve_stems
+from app.export.naming import build_combined_stem, build_timeline_stems, resolve_stems
+from app.export.combine import find_format_mismatch, format_label
 from app.core.model_tester import test_model_on_video
 from app.dataset.dataset_manager import DatasetManager
 from app.extractor.frame_extractor import FrameExtractor
@@ -1017,7 +1019,8 @@ class Core:
             self._push("busy", False)
 
     def run_ml_pipeline(self, video_paths: list, export_fcpxml: bool = False, ml_only: bool = False,
-                        collect_frames=None, timeline_name: str = "", timeline_names=None, event_classes=None):
+                        collect_frames=None, timeline_name: str = "", timeline_names=None, event_classes=None,
+                        combine: bool = False):
         """
         export_fcpxml=True: ML-Pipeline + FCPXML-Timeline, ohne das Video zu schneiden.
         ml_only=True: nur Events erkennen + ML-Pipeline (Daten sammeln), weder schneiden noch FCPXML.
@@ -1026,6 +1029,8 @@ class Core:
         timeline_names: eine Eingabe pro Video (Popup); hat Vorrang vor timeline_name.
         event_classes: Event-Klassen, die die FCPXML-Analyse beruecksichtigt (None = alle). Betrifft NICHT die
             ML-Pipeline (Autolabeling arbeitet immer mit allen erkannten Events).
+        combine: mehrere Videos (in der Reihenfolge von video_paths) in EINE FCPXML-Timeline; timeline_names
+            enthaelt dann nur einen Namen.
         """
         if not video_paths:
             return {"ok": False, "error": "Keine Videos ausgewaehlt."}
@@ -1035,8 +1040,13 @@ class Core:
             return {"ok": False, "error": "Es laeuft bereits ein Vorgang."}
 
         stems = None
+        combine = bool(combine) and bool(export_fcpxml) and not ml_only and len(video_paths) > 1
         if export_fcpxml and not ml_only:
-            stems, err = self._resolve_stems(video_paths, timeline_name, timeline_names)
+            if combine:
+                stems, err = self._resolve_combined_stem(video_paths, timeline_name, timeline_names)
+                err = err or self._check_combined_formats(video_paths)
+            else:
+                stems, err = self._resolve_stems(video_paths, timeline_name, timeline_names)
             if err:
                 return err
             event_classes, err = self._resolve_event_classes(event_classes)
@@ -1060,24 +1070,29 @@ class Core:
         self.cancel_event = threading.Event()
         threading.Thread(
             target=self._ml_pipeline_worker,
-            args=(list(video_paths), self.cancel_event, bool(export_fcpxml), bool(ml_only), stems, event_classes),
+            args=(list(video_paths), self.cancel_event, bool(export_fcpxml), bool(ml_only), stems, event_classes,
+                  combine),
             daemon=True,
         ).start()
         return {"ok": True, "customized": customized, "collectFrames": self.cfg.ml_collect_frames}
 
     def _ml_pipeline_worker(self, video_paths, cancel_event, export_fcpxml=False, ml_only=False, stems=None,
-                            event_classes=None):
+                            event_classes=None, combine=False):
         real_stdout = sys.stdout
         sys.stdout = _LogStream(self)
         self._push("busy", True)
         try:
             os.makedirs(OUTPUT_DIR, exist_ok=True)
             self._sync_model_path()
-            stems = stems or build_timeline_stems(video_paths, "", self.cfg.export_name_prefix)
+            if combine:
+                stems = stems or [build_combined_stem(video_paths, "", self.cfg.export_name_prefix)]
+            else:
+                stems = stems or build_timeline_stems(video_paths, "", self.cfg.export_name_prefix)
             total = len(video_paths)
             totals = _new_ml_totals()
             total_clips = 0
             written: list[str] = []
+            combined_sources: list[dict] = []
             dm = self._dm()
             params = None
             if ml_only:
@@ -1161,7 +1176,16 @@ class Core:
                     self._push("overallProgress", {"idx": idx, "total": total})
                     continue
 
-                if export_fcpxml:
+                if export_fcpxml and combine:
+                    source = analyze_fcpxml_source(
+                        top_marker_count=5,
+                        analysis_event_classes=event_classes,
+                        clip_label_prefix=f"{base} - ",
+                        **analysis_kwargs,
+                    )
+                    combined_sources.append(source)
+                    result = source["analysis"]
+                elif export_fcpxml:
                     result = export_fcpxml_timeline(
                         output_path=os.path.join(OUTPUT_DIR, f"{stems[idx - 1]}.fcpxml"),
                         analysis_event_classes=event_classes,
@@ -1193,6 +1217,13 @@ class Core:
                 )
                 _add_ml_stats(totals, stats)
                 self._push("overallProgress", {"idx": idx, "total": total})
+
+            if combine and combined_sources:
+                combined = write_combined_fcpxml_timeline(
+                    combined_sources, os.path.join(OUTPUT_DIR, f"{stems[0]}.fcpxml"))
+                total_clips = combined["clip_count"]
+                if total_clips:
+                    written.append(stems[0])
 
             if ml_only:
                 report = _build_collect_report(totals, self.cfg, target, collect_conf, scan_notes)
@@ -1393,19 +1424,67 @@ class Core:
             return None, {"ok": False, "error": "Die Anzahl der Timeline-Namen passt nicht zur Anzahl der Videos."}
         return resolve_stems([str(n or "") for n in timeline_names], defaults), None
 
-    def timeline_names(self, video_paths: list, timeline_name: str = "", names=None):
+    def _resolve_combined_stem(self, video_paths: list, timeline_name: str = "", timeline_names=None):
+        """Dateiname der gemeinsamen Timeline (eine Eingabe aus dem Popup hat Vorrang). Gibt ([stem], fehler) zurueck."""
+        default = build_combined_stem(video_paths, str(timeline_name or ""), self.cfg.export_name_prefix)
+        if timeline_names is None:
+            return [default], None
+        if not isinstance(timeline_names, list) or len(timeline_names) != 1:
+            return None, {"ok": False, "error": "Fuer die gemeinsame Timeline wird genau ein Name erwartet."}
+        return resolve_stems([str(timeline_names[0] or "")], [default]), None
+
+    def _check_combined_formats(self, video_paths: list):
+        """Fehler-dict, wenn die Videos nicht in EINE Timeline passen (andere Framerate/Aufloesung), sonst None."""
+        try:
+            infos = [probe_video_format(v) for v in video_paths]
+        except (OSError, subprocess.SubprocessError, ValueError) as e:
+            return {"ok": False, "error": f"Videoformat konnte nicht gelesen werden: {e}"}
+        mismatch = find_format_mismatch(infos)
+        return {"ok": False, "error": mismatch} if mismatch else None
+
+    def video_info(self, video_paths: list):
+        """
+        Infos fuer das Reihenfolge-Popup: Dauer, Format und Erstellungsdatum je Video. 'mismatch' ist ein
+        Text, wenn die Videos nicht in eine gemeinsame Timeline passen (unterschiedliche FPS/Aufloesung).
+        """
+        videos = []
+        infos = []
+        for path in [str(v) for v in (video_paths or [])][:500]:
+            entry = {"path": path, "name": os.path.basename(path), "duration": None, "format": "",
+                     "created": None, "error": None}
+            try:
+                stat = os.stat(path)
+                # Kopierte Dateien haben ein neues ctime, das mtime bleibt das der Aufnahme -> das fruehere zaehlt
+                entry["created"] = min(stat.st_ctime, stat.st_mtime)
+                info = probe_video_format(path)
+                entry["duration"] = info["duration"]
+                entry["format"] = format_label(info)
+                infos.append(info)
+            except (OSError, subprocess.SubprocessError, ValueError) as e:
+                entry["error"] = f"Video konnte nicht gelesen werden: {e}"
+            videos.append(entry)
+        return {"ok": True, "videos": videos, "mismatch": find_format_mismatch(infos)}
+
+    def timeline_names(self, video_paths: list, timeline_name: str = "", names=None, combine: bool = False):
         """
         Vorschau der Dateinamen (gleiche Logik wie beim Export). 'defaults' sind die Standardnamen
         (Praefix + Videoname bzw. eigener Name), 'stems' die Namen nach Auswertung der Eingaben 'names',
         'exists' zeigt, ob die FCPXML-Datei im Ausgabeordner schon vorhanden ist (wuerde ueberschrieben).
+        combine=True: eine gemeinsame Timeline, also genau ein Name.
         """
         videos = [str(v) for v in (video_paths or [])][:500] or ["Videoname.mp4"]
-        defaults = build_timeline_stems(videos, str(timeline_name or ""), self.cfg.export_name_prefix)
-        stems = defaults
-        if isinstance(names, list):
-            typed = [str(n or "") for n in names][:len(videos)]
-            typed += [""] * (len(videos) - len(typed))
-            stems = resolve_stems(typed, defaults)
+        if combine and len(videos) > 1:
+            defaults = [build_combined_stem(videos, str(timeline_name or ""), self.cfg.export_name_prefix)]
+            stems = defaults
+            if isinstance(names, list) and names:
+                stems = resolve_stems([str(names[0] or "")], defaults)
+        else:
+            defaults = build_timeline_stems(videos, str(timeline_name or ""), self.cfg.export_name_prefix)
+            stems = defaults
+            if isinstance(names, list):
+                typed = [str(n or "") for n in names][:len(videos)]
+                typed += [""] * (len(videos) - len(typed))
+                stems = resolve_stems(typed, defaults)
         placeholder = not video_paths
         exists = [False] * len(stems) if placeholder else [
             os.path.isfile(os.path.join(OUTPUT_DIR, f"{s}.fcpxml")) for s in stems
@@ -1414,14 +1493,20 @@ class Core:
                 "placeholder": placeholder, "dir": OUTPUT_DIR,
                 "eventClasses": self._event_classes() if self.current_game else []}
 
-    def export_fcpxml(self, video_paths: list, timeline_name: str = "", timeline_names=None, event_classes=None):
+    def export_fcpxml(self, video_paths: list, timeline_name: str = "", timeline_names=None, event_classes=None,
+                      combine: bool = False):
         if not video_paths:
             return {"ok": False, "error": "Keine Videos ausgewaehlt."}
         if (err := self._require_model()):
             return err
         if self.cancel_event is not None:
             return {"ok": False, "error": "Es laeuft bereits ein Vorgang."}
-        stems, err = self._resolve_stems(video_paths, timeline_name, timeline_names)
+        combine = bool(combine) and len(video_paths) > 1
+        if combine:
+            stems, err = self._resolve_combined_stem(video_paths, timeline_name, timeline_names)
+            err = err or self._check_combined_formats(video_paths)
+        else:
+            stems, err = self._resolve_stems(video_paths, timeline_name, timeline_names)
         if err:
             return err
         event_classes, err = self._resolve_event_classes(event_classes)
@@ -1430,39 +1515,54 @@ class Core:
         self.cancel_event = threading.Event()
         threading.Thread(
             target=self._fcpxml_worker,
-            args=(list(video_paths), self.cancel_event, stems, event_classes),
+            args=(list(video_paths), self.cancel_event, stems, event_classes, combine),
             daemon=True,
         ).start()
         return {"ok": True}
 
-    def _fcpxml_worker(self, video_paths, cancel_event, stems=None, event_classes=None):
+    def _fcpxml_worker(self, video_paths, cancel_event, stems=None, event_classes=None, combine=False):
         real_stdout = sys.stdout
         sys.stdout = _LogStream(self)
         self._push("busy", True)
         try:
             os.makedirs(OUTPUT_DIR, exist_ok=True)
             self._sync_model_path()
-            stems = stems or build_timeline_stems(video_paths, "", self.cfg.export_name_prefix)
+            if combine:
+                stems = stems or [build_combined_stem(video_paths, "", self.cfg.export_name_prefix)]
+            else:
+                stems = stems or build_timeline_stems(video_paths, "", self.cfg.export_name_prefix)
             written: list[str] = []
             total = len(video_paths)
             total_clips = 0
             total_top = 0
+            sources: list[dict] = []
 
             for idx, video in enumerate(video_paths, start=1):
                 if cancel_event.is_set():
                     raise RuntimeError("Vorgang abgebrochen.")
 
                 self._push("status", f"FCPXML-Export: {os.path.basename(video)}")
-                output_path = os.path.join(OUTPUT_DIR, f"{stems[idx - 1]}.fcpxml")
+                progress_cb = lambda phase, pct: self._push("progress", {"phase": phase, "percent": pct})
+                game_context = self._dm().game.llm_context
 
+                if combine:
+                    sources.append(analyze_fcpxml_source(
+                        video, self.cfg, progress_cb, cancel_event, self.current_game, game_context,
+                        analysis_event_classes=event_classes,
+                        clip_label_prefix=f"{os.path.splitext(os.path.basename(video))[0]} - ",
+                    ))
+                    self._push("overallProgress", {"idx": idx, "total": total})
+                    continue
+
+                output_path = os.path.join(OUTPUT_DIR, f"{stems[idx - 1]}.fcpxml")
                 result = export_fcpxml_timeline(
                     video_path=video,
                     output_path=output_path,
                     cfg=self.cfg,
-                    progress_callback=lambda phase, pct: self._push("progress", {"phase": phase, "percent": pct}),
+                    progress_callback=progress_cb,
                     cancel_event=cancel_event,
                     game_name=self.current_game,
-                    game_context=self._dm().game.llm_context,
+                    game_context=game_context,
                     analysis_event_classes=event_classes,
                 )
                 total_clips += result["clip_count"]
@@ -1471,10 +1571,17 @@ class Core:
                     written.append(stems[idx - 1])
                 self._push("overallProgress", {"idx": idx, "total": total})
 
+            if combine:
+                result = write_combined_fcpxml_timeline(sources, os.path.join(OUTPUT_DIR, f"{stems[0]}.fcpxml"))
+                total_clips, total_top = result["clip_count"], result["top_marker_count"]
+                if total_clips:
+                    written.append(stems[0])
+
             self._push("status", "FCPXML-Export fertig")
+            timelines = 1 if combine else total
             self._push("done", {
                 "message": (
-                    f"{total_clips} Clips in {total} Timeline(s) exportiert "
+                    f"{total_clips} Clips in {timelines} Timeline(s) exportiert "
                     f"({total_top} Top-Marker gesetzt). Es wurde KEIN Video geschnitten."
                     + _written_files_note(written)
                 ),
@@ -1851,14 +1958,21 @@ def api_run_ml_pipeline():
     return jsonify(core.run_ml_pipeline(
         data.get("videos", []), bool(data.get("exportFcpxml", False)), bool(data.get("mlOnly", False)),
         data.get("collectFrames"), data.get("timelineName") or "", data.get("timelineNames"),
-        data.get("eventClasses"),
+        data.get("eventClasses"), bool(data.get("combine", False)),
     ))
 
 
 @app.route("/api/timeline_names", methods=["POST"])
 def api_timeline_names():
     data = request.get_json(force=True)
-    return jsonify(core.timeline_names(data.get("videos") or [], data.get("name") or "", data.get("names")))
+    return jsonify(core.timeline_names(
+        data.get("videos") or [], data.get("name") or "", data.get("names"), bool(data.get("combine", False))
+    ))
+
+
+@app.route("/api/video_info", methods=["POST"])
+def api_video_info():
+    return jsonify(core.video_info(request.get_json(force=True).get("videos") or []))
 
 
 @app.route("/api/test_model", methods=["POST"])
@@ -1879,7 +1993,8 @@ def api_open_test_output():
 def api_export_fcpxml():
     data = request.get_json(force=True)
     return jsonify(core.export_fcpxml(
-        data.get("videos", []), data.get("timelineName") or "", data.get("timelineNames"), data.get("eventClasses")
+        data.get("videos", []), data.get("timelineName") or "", data.get("timelineNames"), data.get("eventClasses"),
+        bool(data.get("combine", False)),
     ))
 
 

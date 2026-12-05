@@ -75,6 +75,18 @@ def build_timeline_stems(video_paths: list, custom_name: str = "", prefix: str =
     return _uniquify(stems)
 
 
+def build_combined_stem(video_paths: list, custom_name: str = "", prefix: str = DEFAULT_PREFIX) -> str:
+    """Datei-Stem der gemeinsamen Timeline mehrerer Videos: <Praefix><eigener Name> bzw.
+    <Praefix><erstes Video> + N weitere."""
+    custom = sanitize_name(custom_name)
+    if custom:
+        name = custom
+    else:
+        first = sanitize_name(Path(str(video_paths[0])).stem) if video_paths else ""
+        name = f"{first} + {len(video_paths) - 1} weitere" if first and len(video_paths) > 1 else first
+    return _finalize_stem(f"{_clean_prefix(prefix)}{name}")
+
+
 def resolve_stems(names: list, fallbacks: list[str]) -> list[str]:
     """
     Macht aus frei eingegebenen Dateinamen (komplett, ohne zusaetzliches Praefix) die endgueltigen Stems.

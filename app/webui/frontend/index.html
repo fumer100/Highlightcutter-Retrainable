@@ -8,10 +8,29 @@
 </head>
 <body>
 
+<div id="videoOrderModal" class="modal hidden">
+  <div class="modal-content timelines-modal">
+    <h2>🎞 Reihenfolge der Videos</h2>
+    <p class="modal-hint">Mehrere Videos können in einer gemeinsamen Timeline hintereinander liegen. Prüfe die Reihenfolge – per Drag &amp; Drop oder mit ▲/▼ änderbar.</p>
+    <div class="vo-modes">
+      <label><input type="radio" name="videoOrderMode" value="combine" checked> Eine gemeinsame Timeline</label>
+      <label><input type="radio" name="videoOrderMode" value="separate"> Einzelne Timelines (je Video eine FCPXML)</label>
+    </div>
+    <div id="videoOrderList" class="timeline-names-list"></div>
+    <div id="videoOrderWarning" class="vo-warning hidden"></div>
+    <div class="modal-actions">
+      <button id="videoOrderSortBtn" class="btn btn-outline" title="Älteste Aufnahme zuerst">Nach Erstellungsdatum sortieren</button>
+      <span class="modal-spacer"></span>
+      <button id="videoOrderCancelBtn" class="btn btn-outline">Abbrechen</button>
+      <button id="videoOrderNextBtn" class="btn btn-primary">Weiter</button>
+    </div>
+  </div>
+</div>
+
 <div id="timelineNamesModal" class="modal hidden">
   <div class="modal-content timelines-modal">
     <h2>🎬 Timelines benennen</h2>
-    <p class="modal-hint">Dateiname je Video, ohne Endung. Er gilt für die FCPXML und ihre Log-Dateien und ist auch der Timeline-Name in DaVinci Resolve.</p>
+    <p id="timelineNamesHint" class="modal-hint">Dateiname je Video, ohne Endung. Er gilt für die FCPXML und ihre Log-Dateien und ist auch der Timeline-Name in DaVinci Resolve.</p>
     <div id="timelineNamesList" class="timeline-names-list"></div>
     <div id="timelineEventsBox" class="tn-events hidden">
       <div class="tn-events-title">YOLO-Events für die Timeline-Analyse</div>

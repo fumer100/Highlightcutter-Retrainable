@@ -72,8 +72,8 @@ if str(_PROJECT_ROOT) not in sys.path:
 
 from app.scoring.transcriber import transcribe_audio
 from app.scoring.worthiness_scorer import score_windows as _llm_score_windows
-from app.export.fcpxml_exporter import build_fcpxml
-
+from app.export.fcpxml_exporter import build_fcpxml, build_fcpxml_combined
+from app.export.combine import find_format_mismatch, merge_reports
 print("=" * 40)
 print(f"PyTorch Version: {torch.__version__}")
 print(f"CUDA verfügbar?: {torch.cuda.is_available()}")
@@ -1457,8 +1457,9 @@ def export_fcpxml_timeline(
     Heuristik-Score) bekommen einen roten Marker in der Clip-Mitte.
     analysis_event_classes: nur diese YOLO-Event-Klassen loesen Clips aus (None = alle).
     """
-    analysis = _analyze_segments(video_path, cfg, progress_callback, cancel_event, game_name, game_context,
-                                 analysis_event_classes)
+    source = analyze_fcpxml_source(video_path, cfg, progress_callback, cancel_event, game_name, game_context,
+                                   top_marker_count, analysis_event_classes)
+    analysis = source["analysis"]
 
     result = {
         "yolo_event_times": analysis["yolo_event_times"],
@@ -1468,41 +1469,20 @@ def export_fcpxml_timeline(
         "top_clip_indices": [],
     }
 
-    if not analysis["all_segments"]:
+    if not source["clips"]:
         return result
 
-    intro_metadata = analysis["intro_metadata"]
-
-    def _rank_value(meta: dict) -> float:
-        if meta.get("llm_worthiness_score") is not None:
-            return meta["llm_worthiness_score"]
-        return meta["score"]
-
-    ranked_indices = sorted(range(len(intro_metadata)), key=lambda i: _rank_value(intro_metadata[i]), reverse=True)
-    top_indices = set(ranked_indices[:max(0, top_marker_count)])
-
-    clips = []
-    for i, (s, e) in enumerate(analysis["all_segments"]):
-        meta = intro_metadata[i]
-        clips.append({
-            "start": s,
-            "end": e,
-            "label": f"Clip {i + 1:03d}",
-            "marker_label": f"Top Highlight (Score {_rank_value(meta):.0f})",
-        })
-
-    fps_num, fps_den = get_video_fps(video_path)
-    width, height = get_video_resolution(video_path)
-    source_duration = get_video_duration(video_path)
+    clips = source["clips"]
+    top_indices = source["top_marker_indices"]
 
     xml_text = build_fcpxml(
         video_path=video_path,
         clips=clips,
-        fps_num=fps_num,
-        fps_den=fps_den,
-        width=width,
-        height=height,
-        source_duration_sec=source_duration,
+        fps_num=source["fps_num"],
+        fps_den=source["fps_den"],
+        width=source["width"],
+        height=source["height"],
+        source_duration_sec=source["source_duration_sec"],
         project_name=Path(output_path).stem,
         top_marker_indices=top_indices,
     )
@@ -1515,10 +1495,118 @@ def export_fcpxml_timeline(
           f"{len(top_indices)} Top-Marker)")
 
     _write_report_files(output_path, analysis["log_text"], analysis["timeline_rows"],
-                         analysis["final_timeline_rows"], intro_metadata)
+                         analysis["final_timeline_rows"], analysis["intro_metadata"])
 
     result["clip_count"] = len(clips)
     result["top_clip_indices"] = sorted(top_indices)
+    return result
+
+
+def analyze_fcpxml_source(
+    video_path: str,
+    cfg: Config,
+    progress_callback=None,
+    cancel_event=None,
+    game_name: str | None = None,
+    game_context: dict | None = None,
+    top_marker_count: int = 5,
+    analysis_event_classes: list | None = None,
+    clip_label_prefix: str = "",
+) -> dict:
+    """
+    Analysiert EIN Video und liefert alles, was fuer die FCPXML-Timeline noetig ist (ohne etwas zu
+    schreiben): "analysis" (Ergebnis von _analyze_segments), "clips", "top_marker_indices" und - nur
+    wenn es Clips gibt - Format/Dauer des Videos. Wird fuer Einzel- und Kombi-Timelines genutzt.
+    clip_label_prefix: optionaler Praefix der Clip-Namen (z.B. Videoname in der Kombi-Timeline).
+    """
+    analysis = _analyze_segments(video_path, cfg, progress_callback, cancel_event, game_name, game_context,
+                                 analysis_event_classes)
+    source = {
+        "video_path": video_path,
+        "analysis": analysis,
+        "clips": [],
+        "top_marker_indices": set(),
+    }
+    if not analysis["all_segments"]:
+        return source
+
+    intro_metadata = analysis["intro_metadata"]
+
+    def _rank_value(meta: dict) -> float:
+        if meta.get("llm_worthiness_score") is not None:
+            return meta["llm_worthiness_score"]
+        return meta["score"]
+
+    ranked_indices = sorted(range(len(intro_metadata)), key=lambda i: _rank_value(intro_metadata[i]), reverse=True)
+    source["top_marker_indices"] = set(ranked_indices[:max(0, top_marker_count)])
+
+    for i, (s, e) in enumerate(analysis["all_segments"]):
+        meta = intro_metadata[i]
+        source["clips"].append({
+            "start": s,
+            "end": e,
+            "label": f"{clip_label_prefix}Clip {i + 1:03d}",
+            "marker_label": f"Top Highlight (Score {_rank_value(meta):.0f})",
+        })
+
+    source["fps_num"], source["fps_den"] = get_video_fps(video_path)
+    source["width"], source["height"] = get_video_resolution(video_path)
+    source["source_duration_sec"] = get_video_duration(video_path)
+    return source
+
+
+def probe_video_format(video_path: str) -> dict:
+    """Format-Infos eines Videos (fuer die Pruefung 'passen alle Videos in eine Timeline?')."""
+    fps_num, fps_den = get_video_fps(video_path)
+    width, height = get_video_resolution(video_path)
+    return {"path": video_path, "fps_num": fps_num, "fps_den": fps_den, "width": width, "height": height,
+            "duration": get_video_duration(video_path)}
+
+
+def write_combined_fcpxml_timeline(sources: list[dict], output_path: str) -> dict:
+    """
+    Schreibt EINE FCPXML-Timeline aus den Ergebnissen von analyze_fcpxml_source() mehrerer Videos - in der
+    Reihenfolge der Liste. Videos ohne Clips werden uebersprungen. Alle Videos muessen dasselbe Format
+    (Framerate/Aufloesung) haben (sonst ValueError). Schreibt zusaetzlich die zusammengefuehrten Log-Dateien.
+    Gibt {"clip_count", "top_marker_count", "output_path"} zurueck; ohne Clips wird keine Datei geschrieben.
+    """
+    used = [s for s in sources if s["clips"]]
+    result = {"output_path": output_path, "clip_count": 0, "top_marker_count": 0}
+    if not used:
+        return result
+
+    mismatch = find_format_mismatch([
+        {"path": s["video_path"], "fps_num": s["fps_num"], "fps_den": s["fps_den"],
+         "width": s["width"], "height": s["height"]} for s in used
+    ])
+    if mismatch:
+        raise ValueError(mismatch)
+
+    first = used[0]
+    xml_text = build_fcpxml_combined(
+        sources=used,
+        fps_num=first["fps_num"],
+        fps_den=first["fps_den"],
+        width=first["width"],
+        height=first["height"],
+        project_name=Path(output_path).stem,
+    )
+
+    os.makedirs(os.path.dirname(output_path) or ".", exist_ok=True)
+    with open(output_path, "w", encoding="utf-8") as f:
+        f.write(xml_text)
+
+    clip_count = sum(len(s["clips"]) for s in used)
+    top_count = sum(len(s["top_marker_indices"]) for s in used)
+    print(f"[FCPXML] Kombi-Timeline gespeichert: {output_path} ({len(used)} Videos, {clip_count} Clips, "
+          f"{top_count} Top-Marker)")
+
+    merged = merge_reports(used)
+    _write_report_files(output_path, merged["log_text"], merged["timeline_rows"],
+                         merged["final_timeline_rows"], merged["intro_metadata"])
+
+    result["clip_count"] = clip_count
+    result["top_marker_count"] = top_count
     return result
 
 

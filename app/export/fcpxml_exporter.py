@@ -48,27 +48,73 @@ def build_fcpxml(
     top_marker_indices: Indizes in 'clips', die einen roten Marker in der
     Clip-Mitte bekommen sollen.
     """
-    fps = Fraction(fps_num, fps_den)
+    return build_fcpxml_combined(
+        sources=[{
+            "video_path": video_path,
+            "clips": clips,
+            "source_duration_sec": source_duration_sec,
+            "top_marker_indices": top_marker_indices,
+        }],
+        fps_num=fps_num,
+        fps_den=fps_den,
+        width=width,
+        height=height,
+        project_name=project_name,
+    )
 
-    asset_uri = Path(video_path).resolve().as_uri()
-    asset_duration = _rational_time(source_duration_sec, fps)
+
+def build_fcpxml_combined(
+    sources: list[dict],
+    fps_num: int,
+    fps_den: int,
+    width: int,
+    height: int,
+    project_name: str,
+) -> str:
+    """
+    Baut EINE Timeline aus den Clips mehrerer Quellvideos, hintereinander in
+    der Reihenfolge von 'sources' (Solo-Modus, kein Multicam). Alle Quellen
+    muessen dieselbe Framerate/Aufloesung haben (die Timeline hat genau ein
+    Format) - das prueft der Aufrufer.
+
+    sources: [{"video_path": str, "clips": [{"start", "end", "label",
+    "marker_label"}], "source_duration_sec": float, "top_marker_indices":
+    set}, ...] - clips/top_marker_indices wie bei build_fcpxml.
+    """
+    fps = Fraction(fps_num, fps_den)
     frame_duration_frac = Fraction(1, 1) / fps
     frame_duration = f"{frame_duration_frac.numerator}/{frame_duration_frac.denominator}s"
-
-    asset_frames = round(source_duration_sec * fps)
 
     # Alle Clip-Positionen in GANZEN FRAMES berechnen. Start und Laenge werden je Clip gerundet und die
     # Timeline-Position ist die Summe der bereits gerundeten Laengen - so schliessen die Clips exakt
     # aneinander (keine Ueberlappung/Luecke von 1 Frame, sonst legt Resolve das Audio auf eine 2. Spur).
+    # Das gilt auch ueber Videogrenzen hinweg: der Offset laeuft ueber alle Quellen weiter.
+    resource_lines = [
+        f'    <format id="r1" name="HighlightCutterFormat" frameDuration="{frame_duration}" '
+        f'width="{width}" height="{height}"/>',
+    ]
     frame_clips = []
     offset_frames = 0
-    for idx, clip in enumerate(clips):
-        start_frames = max(0, round(clip["start"] * fps))
-        dur_frames = max(1, round((clip["end"] - clip["start"]) * fps))
-        if asset_frames and start_frames + dur_frames > asset_frames:
-            dur_frames = max(1, asset_frames - start_frames)
-        frame_clips.append((idx, clip, start_frames, dur_frames, offset_frames))
-        offset_frames += dur_frames
+    for source_idx, source in enumerate(sources):
+        asset_id = f"r{source_idx + 2}"
+        video_path = source["video_path"]
+        asset_uri = Path(video_path).resolve().as_uri()
+        asset_duration = _rational_time(source["source_duration_sec"], fps)
+        resource_lines.append(
+            f'    <asset id="{asset_id}" name="{escape(Path(video_path).name)}" '
+            f'src="{escape(asset_uri)}" start="0s" duration="{asset_duration}" '
+            f'hasVideo="1" hasAudio="1" format="r1" audioSources="1" audioChannels="2"/>'
+        )
+
+        asset_frames = round(source["source_duration_sec"] * fps)
+        top_marker_indices = source["top_marker_indices"]
+        for idx, clip in enumerate(source["clips"]):
+            start_frames = max(0, round(clip["start"] * fps))
+            dur_frames = max(1, round((clip["end"] - clip["start"]) * fps))
+            if asset_frames and start_frames + dur_frames > asset_frames:
+                dur_frames = max(1, asset_frames - start_frames)
+            frame_clips.append((asset_id, idx, clip, idx in top_marker_indices, start_frames, dur_frames, offset_frames))
+            offset_frames += dur_frames
 
     seq_duration = _frames_time(offset_frames, fps)
 
@@ -77,11 +123,7 @@ def build_fcpxml(
         "<!DOCTYPE fcpxml>",
         '<fcpxml version="1.9">',
         "  <resources>",
-        f'    <format id="r1" name="HighlightCutterFormat" frameDuration="{frame_duration}" '
-        f'width="{width}" height="{height}"/>',
-        f'    <asset id="r2" name="{escape(Path(video_path).name)}" '
-        f'src="{escape(asset_uri)}" start="0s" duration="{asset_duration}" '
-        f'hasVideo="1" hasAudio="1" format="r1" audioSources="1" audioChannels="2"/>',
+        *resource_lines,
         "  </resources>",
         "  <library>",
         '    <event name="Highlight Cutter Export">',
@@ -90,17 +132,17 @@ def build_fcpxml(
         "          <spine>",
     ]
 
-    for idx, clip, start_frames, dur_frames, clip_offset_frames in frame_clips:
+    for asset_id, idx, clip, is_top, start_frames, dur_frames, clip_offset_frames in frame_clips:
         offset = _frames_time(clip_offset_frames, fps)
         start = _frames_time(start_frames, fps)
         clip_dur = _frames_time(dur_frames, fps)
         name = escape(clip.get("label", f"Clip {idx + 1}"))
 
-        if idx in top_marker_indices:
+        if is_top:
             marker_start = _frames_time(start_frames + dur_frames // 2, fps)
             marker_label = escape(clip.get("marker_label", "Top Highlight"))
             lines.append(
-                f'            <asset-clip ref="r2" name="{name}" offset="{offset}" '
+                f'            <asset-clip ref="{asset_id}" name="{name}" offset="{offset}" '
                 f'start="{start}" duration="{clip_dur}">'
             )
             lines.append(
@@ -110,7 +152,7 @@ def build_fcpxml(
             lines.append("            </asset-clip>")
         else:
             lines.append(
-                f'            <asset-clip ref="r2" name="{name}" offset="{offset}" '
+                f'            <asset-clip ref="{asset_id}" name="{name}" offset="{offset}" '
                 f'start="{start}" duration="{clip_dur}"/>'
             )
 

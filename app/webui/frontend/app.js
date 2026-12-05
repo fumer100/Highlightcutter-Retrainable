@@ -323,9 +323,17 @@ function bindEvents() {
     if (res.customized !== null && res.customized !== undefined) updateSettingsHeader(res.customized);
   });
 
-  // FCPXML-Prozesse starten erst nach dem Benennen im Popup
-  document.getElementById("mlPipelineFcpxmlBtn").addEventListener("click", () => openTimelineNamesModal("ml"));
-  document.getElementById("exportFcpxmlBtn").addEventListener("click", () => openTimelineNamesModal("export"));
+  // FCPXML-Prozesse starten erst nach dem Benennen im Popup (bei mehreren Videos vorher: Reihenfolge-Popup)
+  document.getElementById("mlPipelineFcpxmlBtn").addEventListener("click", () => startFcpxmlFlow("ml"));
+  document.getElementById("exportFcpxmlBtn").addEventListener("click", () => startFcpxmlFlow("export"));
+
+  document.getElementById("videoOrderNextBtn").addEventListener("click", confirmVideoOrder);
+  document.getElementById("videoOrderCancelBtn").addEventListener("click", closeVideoOrderModal);
+  document.getElementById("videoOrderSortBtn").addEventListener("click", sortVideoOrderByDate);
+  document.querySelectorAll('input[name="videoOrderMode"]').forEach((r) => r.addEventListener("change", renderVideoOrder));
+  document.getElementById("videoOrderModal").addEventListener("keydown", (e) => {
+    if (e.key === "Escape") closeVideoOrderModal();
+  });
 
   document.getElementById("timelineNamesStartBtn").addEventListener("click", startFcpxmlWithNames);
   document.getElementById("timelineNamesCancelBtn").addEventListener("click", closeTimelineNamesModal);
@@ -743,28 +751,41 @@ function renderVideoList() {
 // Popup "Timelines benennen": ein Eingabefeld pro Video, vorbelegt mit dem Standard-Namensformat
 // ------------------------------------------------------------
 
-const tnState = { kind: null, videos: [], defaults: [], timer: null, token: 0 };
+const tnState = { kind: null, videos: [], combine: false, defaults: [], timer: null, token: 0 };
 
-async function openTimelineNamesModal(kind) {
+// Einstieg der FCPXML-Buttons: bei mehreren Videos zuerst die Reihenfolge bestaetigen
+async function startFcpxmlFlow(kind) {
+  if (state.busy) return;
+  if (!state.videos.length) { showToast("Keine Videos ausgewählt.", "warn"); return; }
+  if (state.videos.length === 1) { openTimelineNamesModal(kind); return; }
+  await openVideoOrderModal(kind);
+}
+
+async function openTimelineNamesModal(kind, videosInOrder = null, combine = false) {
   if (state.busy) return;
   if (!state.videos.length) { showToast("Keine Videos ausgewählt.", "warn"); return; }
 
-  const videos = [...state.videos];
-  const res = await apiPost("/api/timeline_names", { videos });
+  const videos = videosInOrder ? [...videosInOrder] : [...state.videos];
+  const res = await apiPost("/api/timeline_names", { videos, combine });
   if (!res.ok) { showToast(res.error || "Namen konnten nicht berechnet werden.", "error"); return; }
 
-  Object.assign(tnState, { kind, videos, defaults: res.defaults, eventClasses: res.eventClasses || [] });
+  Object.assign(tnState, { kind, videos, combine, defaults: res.defaults, eventClasses: res.eventClasses || [] });
+  document.getElementById("timelineNamesHint").textContent = combine
+    ? "Name der gemeinsamen Timeline, ohne Endung. Er gilt für die FCPXML und ihre Log-Dateien und ist auch der Timeline-Name in DaVinci Resolve."
+    : "Dateiname je Video, ohne Endung. Er gilt für die FCPXML und ihre Log-Dateien und ist auch der Timeline-Name in DaVinci Resolve.";
   renderTimelineEventChoices();
   const list = document.getElementById("timelineNamesList");
   list.innerHTML = "";
-  videos.forEach((v, i) => {
+  // Gemeinsame Timeline: eine Zeile mit allen Videos, sonst eine Zeile je Video
+  const rows = combine ? [videos] : videos.map((v) => [v]);
+  rows.forEach((group, i) => {
     const row = document.createElement("div");
     row.className = "tn-row";
 
     const img = document.createElement("img");
     img.className = "tn-thumb";
     img.alt = "";
-    img.src = `/api/video_thumb?path=${encodeURIComponent(v)}`;
+    img.src = `/api/video_thumb?path=${encodeURIComponent(group[0])}`;
     img.addEventListener("error", () => img.classList.add("no-thumb"));
     row.appendChild(img);
 
@@ -772,7 +793,7 @@ async function openTimelineNamesModal(kind) {
     main.className = "tn-main";
     const label = document.createElement("div");
     label.className = "tn-video";
-    label.textContent = v.split(/[\\/]/).pop();
+    label.textContent = group.map((v, n) => `${group.length > 1 ? `${n + 1}. ` : ""}${v.split(/[\\/]/).pop()}`).join("  →  ");
     const input = document.createElement("input");
     input.type = "text";
     input.className = "tn-input";
@@ -796,6 +817,155 @@ async function openTimelineNamesModal(kind) {
 
 function closeTimelineNamesModal() {
   document.getElementById("timelineNamesModal").classList.add("hidden");
+}
+
+// ------------------------------------------------------------
+// Popup "Reihenfolge der Videos": nur bei mehreren Videos, vor dem Benennen
+// ------------------------------------------------------------
+
+const ovState = { kind: null, items: [], mismatch: null, dragIdx: null };
+
+function videoOrderCombine() {
+  return document.querySelector('input[name="videoOrderMode"]:checked').value === "combine";
+}
+
+async function openVideoOrderModal(kind) {
+  const res = await apiPost("/api/video_info", { videos: [...state.videos] });
+  if (!res.ok) { showToast(res.error || "Video-Infos konnten nicht gelesen werden.", "error"); return; }
+  Object.assign(ovState, { kind, items: res.videos, mismatch: res.mismatch, dragIdx: null });
+  document.querySelector('input[name="videoOrderMode"][value="combine"]').checked = true;
+  renderVideoOrder();
+  document.getElementById("videoOrderModal").classList.remove("hidden");
+}
+
+function closeVideoOrderModal() {
+  document.getElementById("videoOrderModal").classList.add("hidden");
+}
+
+function moveVideoOrderItem(from, to) {
+  if (from === to || from < 0 || to < 0 || from >= ovState.items.length || to >= ovState.items.length) return;
+  const [item] = ovState.items.splice(from, 1);
+  ovState.items.splice(to, 0, item);
+  renderVideoOrder();
+}
+
+// Aelteste Aufnahme zuerst; Videos ohne Datum ans Ende (stabile Sortierung)
+function sortVideoOrderByDate() {
+  ovState.items.sort((a, b) => (a.created ?? Infinity) - (b.created ?? Infinity));
+  renderVideoOrder();
+}
+
+function renderVideoOrder() {
+  const combine = videoOrderCombine();
+  const list = document.getElementById("videoOrderList");
+  list.innerHTML = "";
+  list.classList.toggle("vo-list-disabled", !combine);
+  document.getElementById("videoOrderSortBtn").disabled = !combine;
+
+  ovState.items.forEach((item, i) => {
+    const row = document.createElement("div");
+    row.className = "vo-row";
+    row.draggable = combine;
+
+    const pos = document.createElement("div");
+    pos.className = "vo-pos";
+    pos.textContent = String(i + 1);
+
+    const img = document.createElement("img");
+    img.className = "tn-thumb";
+    img.alt = "";
+    img.draggable = false;
+    img.src = `/api/video_thumb?path=${encodeURIComponent(item.path)}`;
+    img.addEventListener("error", () => img.classList.add("no-thumb"));
+
+    const main = document.createElement("div");
+    const name = document.createElement("div");
+    name.className = "vo-name";
+    name.textContent = item.name;
+    name.title = item.path;
+    const meta = document.createElement("div");
+    meta.className = "vo-meta";
+    if (item.error) {
+      meta.classList.add("error");
+      meta.textContent = `⚠ ${item.error}`;
+    } else {
+      const parts = [formatClock(item.duration), item.format];
+      if (item.created) parts.push(new Date(item.created * 1000).toLocaleString("de-DE", { dateStyle: "short", timeStyle: "short" }));
+      meta.textContent = parts.join("  ·  ");
+    }
+    main.append(name, meta);
+
+    const buttons = document.createElement("div");
+    buttons.className = "vo-buttons";
+    const up = document.createElement("button");
+    up.textContent = "▲";
+    up.title = "Nach oben";
+    up.disabled = !combine || i === 0;
+    up.addEventListener("click", () => moveVideoOrderItem(i, i - 1));
+    const down = document.createElement("button");
+    down.textContent = "▼";
+    down.title = "Nach unten";
+    down.disabled = !combine || i === ovState.items.length - 1;
+    down.addEventListener("click", () => moveVideoOrderItem(i, i + 1));
+    buttons.append(up, down);
+
+    row.append(pos, img, main, buttons);
+
+    if (combine) {
+      row.addEventListener("dragstart", (e) => {
+        ovState.dragIdx = i;
+        row.classList.add("dragging");
+        e.dataTransfer.effectAllowed = "move";
+        e.dataTransfer.setData("text/plain", String(i));
+      });
+      row.addEventListener("dragend", () => {
+        ovState.dragIdx = null;
+        list.querySelectorAll(".vo-row").forEach((r) => r.classList.remove("dragging", "drop-before", "drop-after"));
+      });
+      row.addEventListener("dragover", (e) => {
+        if (ovState.dragIdx === null) return;
+        e.preventDefault();
+        const rect = row.getBoundingClientRect();
+        const after = e.clientY > rect.top + rect.height / 2;
+        row.classList.toggle("drop-after", after);
+        row.classList.toggle("drop-before", !after);
+      });
+      row.addEventListener("dragleave", () => row.classList.remove("drop-before", "drop-after"));
+      row.addEventListener("drop", (e) => {
+        e.preventDefault();
+        const from = ovState.dragIdx;
+        if (from === null) return;
+        const after = row.classList.contains("drop-after");
+        // Zielindex nach dem Entfernen des gezogenen Elements
+        let to = i + (after ? 1 : 0);
+        if (from < to) to -= 1;
+        ovState.dragIdx = null;
+        moveVideoOrderItem(from, to);
+      });
+    }
+    list.appendChild(row);
+  });
+
+  const unreadable = ovState.items.some((it) => it.error);
+  const blocked = combine && (ovState.mismatch || unreadable);
+  const warning = document.getElementById("videoOrderWarning");
+  warning.classList.toggle("hidden", !blocked);
+  if (blocked) {
+    warning.textContent = (ovState.mismatch || "Mindestens ein Video konnte nicht gelesen werden.")
+      + "\n\nWähle „Einzelne Timelines“ oder entferne die abweichenden Videos aus der Liste.";
+  }
+  document.getElementById("videoOrderNextBtn").disabled = !!blocked;
+}
+
+function confirmVideoOrder() {
+  const combine = videoOrderCombine();
+  const paths = ovState.items.map((it) => it.path);
+  closeVideoOrderModal();
+  if (combine) {
+    state.videos = paths;
+    renderVideoList();
+  }
+  openTimelineNamesModal(ovState.kind, combine ? paths : null, combine);
 }
 
 // Eine Checkbox je YOLO-Event-Klasse des Spiels, alle vorausgewaehlt
@@ -824,6 +994,7 @@ function refreshTimelineNameNotes() {
     const token = ++tnState.token;
     const res = await apiPost("/api/timeline_names", {
       videos: tnState.videos,
+      combine: tnState.combine,
       names: inputs.map((i) => i.value.trim()),
     });
     if (token !== tnState.token || !res.ok) return;
@@ -848,7 +1019,7 @@ async function startFcpxmlWithNames() {
   if (state.busy) return;
   const names = [...document.querySelectorAll("#timelineNamesList .tn-input")].map((i) => i.value.trim());
   const videos = tnState.videos;
-  if (!videos.length || names.length !== videos.length) return;
+  if (!videos.length || names.length !== (tnState.combine ? 1 : videos.length)) return;
 
   const eventClasses = [...document.querySelectorAll("#timelineEventsList input:checked")].map((cb) => cb.value);
   if (tnState.eventClasses.length && !eventClasses.length && !confirm(
@@ -858,7 +1029,10 @@ async function startFcpxmlWithNames() {
 
   closeTimelineNamesModal();
   setBusy(true);
-  const body = { videos, timelineNames: names, eventClasses: tnState.eventClasses.length ? eventClasses : null };
+  const body = {
+    videos, timelineNames: names, combine: tnState.combine,
+    eventClasses: tnState.eventClasses.length ? eventClasses : null,
+  };
   const res = tnState.kind === "export"
     ? await apiPost("/api/export_fcpxml", body)
     : await apiPost("/api/run_ml_pipeline", { ...body, exportFcpxml: true });
