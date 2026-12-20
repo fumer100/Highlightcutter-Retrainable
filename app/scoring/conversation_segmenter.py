@@ -19,7 +19,7 @@ import numpy as np
 
 from app.scoring.worthiness_scorer import score_windows
 
-_MIN_SPAN_SPEECH_SEC = 1.0   # isolierte Mini-Schnipsel (z.B. einzelnes "ja") nicht als eigener Clip
+_MIN_SPAN_SPEECH_SEC = 0.5   # isolierte Mini-Schnipsel (z.B. einzelnes "ja") nicht als eigener Clip
 _MAX_EXCERPT_CHARS = 1800
 
 _CONVERSATION_PROMPT = """Du bewertest zusammenhaengende Gespraechs-Abschnitte eines \
@@ -88,7 +88,8 @@ def _split_long_run(run: list, max_block_sec: float) -> list[list]:
         candidates = [0]
     balanced = [i for i in candidates if run[i].end - run[0].start >= max_block_sec * 0.4]
     pool = balanced or candidates
-    split_at = max(pool, key=lambda i: run[i + 1].start - run[i].end)
+    # Bei gleich grossen Luecken (z.B. Raster-Zeitstempel) den spaetesten Kandidaten nehmen, nicht den fruehesten
+    split_at = max(pool, key=lambda i: (round(run[i + 1].start - run[i].end, 2), i))
 
     return _split_long_run(run[:split_at + 1], max_block_sec) + _split_long_run(run[split_at + 1:], max_block_sec)
 
@@ -218,14 +219,16 @@ def shape_block_spans(
         return use_audio and _loud_ratio(rms, times, a, b, loud_threshold) >= cfg.conversation_loud_gap_ratio
 
     pieces: list[list] = []  # [start, end, speech_sec]
-    for seg in block["segments"]:
+    # Wort-Zeitstempel sind genauer als Segmentgrenzen; ohne Woerter (alter Cache) wird das Segment genommen
+    units = [(a, b) for seg in block["segments"] for a, b in (getattr(seg, "words", None) or [(seg.start, seg.end)])]
+    for unit_start, unit_end in units:
         if pieces:
-            gap = seg.start - pieces[-1][1]
-            if gap < cfg.conversation_cut_gap_sec or gap_has_activity(pieces[-1][1], seg.start):
-                pieces[-1][1] = seg.end
-                pieces[-1][2] += seg.end - seg.start
+            gap = unit_start - pieces[-1][1]
+            if gap < cfg.conversation_cut_gap_sec or gap_has_activity(pieces[-1][1], unit_start):
+                pieces[-1][1] = max(pieces[-1][1], unit_end)
+                pieces[-1][2] += unit_end - unit_start
                 continue
-        pieces.append([seg.start, seg.end, seg.end - seg.start])
+        pieces.append([unit_start, unit_end, unit_end - unit_start])
 
     spans: list[tuple[float, float]] = []
     pad = cfg.conversation_pad_sec

@@ -7,7 +7,7 @@ Sprache/Kommentar/Lachen-Beschreibung im Transkript), unabhaengig von den
 YOLO-/Audio-Peak-Signalen.
 """
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import hashlib
 import json
 from pathlib import Path
@@ -23,19 +23,28 @@ class TranscriptSegment:
     start: float
     end: float
     text: str
+    # (start, end) je Wort - Whisper-Segmentgrenzen sind grob (oft ein festes Raster, z.B. 2 s) und
+    # eignen sich nicht, um Sprechpausen zu finden; die Wort-Zeitstempel schon.
+    words: list = field(default_factory=list)
+
+
+# Teil des Cache-Schluessels: aeltere Caches ohne Wort-Zeitstempel werden nicht mehr verwendet
+_CACHE_FORMAT = "words-v1"
 
 
 def _cache_path(video_path: str, model_size: str, language: str | None) -> Path:
     video_file = Path(video_path).resolve()
     stat = video_file.stat()
-    raw = "|".join([str(video_file), str(stat.st_size), str(stat.st_mtime), model_size, language or "auto"])
+    raw = "|".join([str(video_file), str(stat.st_size), str(stat.st_mtime), model_size, language or "auto",
+                    _CACHE_FORMAT])
     return _TRANSCRIPT_CACHE_DIR / f"{hashlib.sha1(raw.encode('utf-8')).hexdigest()}.json"
 
 
 def _load_cached(path: Path) -> list[TranscriptSegment] | None:
     try:
         with open(path, "r", encoding="utf-8") as f:
-            return [TranscriptSegment(float(s), float(e), str(t)) for s, e, t in json.load(f)]
+            return [TranscriptSegment(float(s), float(e), str(t), [(float(a), float(b)) for a, b in w])
+                    for s, e, t, w in json.load(f)]
     except Exception:
         return None
 
@@ -76,6 +85,7 @@ def transcribe_audio(
         language=language,
         vad_filter=True,
         beam_size=1,
+        word_timestamps=True,
     )
 
     segments: list[TranscriptSegment] = []
@@ -87,7 +97,8 @@ def transcribe_audio(
 
         text = seg.text.strip()
         if text:
-            segments.append(TranscriptSegment(start=seg.start, end=seg.end, text=text))
+            words = [(w.start, w.end) for w in (seg.words or []) if w.end > w.start]
+            segments.append(TranscriptSegment(start=seg.start, end=seg.end, text=text, words=words))
 
         if progress_callback is not None:
             progress_callback("Transkription", min(100.0, seg.end / total_duration * 100))
@@ -96,7 +107,7 @@ def transcribe_audio(
     try:
         _TRANSCRIPT_CACHE_DIR.mkdir(parents=True, exist_ok=True)
         with open(cache_file, "w", encoding="utf-8") as f:
-            json.dump([[s.start, s.end, s.text] for s in segments], f, ensure_ascii=False)
+            json.dump([[s.start, s.end, s.text, s.words] for s in segments], f, ensure_ascii=False)
     except OSError as e:
         print(f"[STT] Cache konnte nicht gespeichert werden: {e}")
     if progress_callback is not None:
