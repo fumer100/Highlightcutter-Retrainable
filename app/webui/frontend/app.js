@@ -91,6 +91,10 @@ function applyState(s) {
   updateDatasetBadge();
   renderBootstrapBanner();
   updateActionButtons();
+  // Seite wurde waehrend einer offenen Gespraechs-Auswahl neu geladen: Dialog wieder anzeigen
+  if (s.conversationReview && document.getElementById("conversationReviewModal").classList.contains("hidden")) {
+    openConversationReview(s.conversationReview);
+  }
 }
 
 async function refreshState() {
@@ -164,6 +168,7 @@ function connectEvents() {
       case "stateChanged": refreshState(); break;
       case "modelTestResult": onModelTestResult(data); break;
       case "firstModelReady": onFirstModelReady(data); break;
+      case "conversationReview": openConversationReview(data); break;
     }
   };
   es.onerror = () => {
@@ -337,6 +342,11 @@ function bindEvents() {
 
   document.getElementById("timelineNamesStartBtn").addEventListener("click", startFcpxmlWithNames);
   document.getElementById("timelineNamesCancelBtn").addEventListener("click", closeTimelineNamesModal);
+  document.getElementById("convSuggestedBtn").addEventListener("click", () => setConvSelection("suggested"));
+  document.getElementById("convAllBtn").addEventListener("click", () => setConvSelection("all"));
+  document.getElementById("convNoneBtn").addEventListener("click", () => setConvSelection("none"));
+  document.getElementById("convConfirmBtn").addEventListener("click", () => submitConversationReview(false));
+  document.getElementById("convCancelBtn").addEventListener("click", () => submitConversationReview(true));
   document.getElementById("timelineNamesDefaultBtn").addEventListener("click", () => {
     document.querySelectorAll("#timelineNamesList .tn-input").forEach((inp, i) => { inp.value = tnState.defaults[i] ?? ""; });
     refreshTimelineNameNotes();
@@ -820,6 +830,195 @@ function closeTimelineNamesModal() {
 }
 
 // ------------------------------------------------------------
+// Popup "Gespraeche auswaehlen" (Gespraechsmodus, Beta): Themen + Saetze vor der finalen Timeline
+// ------------------------------------------------------------
+
+const convState = { topics: [], hasEvents: false };  // [{data, box, details, sentences: [{data, box, row}]}]
+
+function convSentenceSeconds(s) {
+  return Math.max(0, s.data.end - s.data.start);
+}
+
+// "kill ×2" je Klasse; abgedeckte Events (liegen in einem Gameplay-Clip) sind gedimmt
+function makeConvEventChips(events) {
+  const wrap = document.createElement("div");
+  wrap.className = "conv-events";
+  const groups = new Map();
+  events.forEach((ev) => {
+    const key = `${ev.c}|${ev.covered}`;
+    if (!groups.has(key)) groups.set(key, { c: ev.c, covered: ev.covered, times: [] });
+    groups.get(key).times.push(ev.t);
+  });
+  groups.forEach((g) => {
+    const chip = document.createElement("span");
+    chip.className = "conv-ev" + (g.covered ? " covered" : " lost");
+    chip.textContent = `🎯 ${g.c}${g.times.length > 1 ? ` ×${g.times.length}` : ""}`;
+    chip.title = (g.covered
+      ? "Bleibt auch ohne diesen Satz erhalten (liegt in einem Gameplay-Clip). "
+      : "Fällt weg, wenn dieser Satz nicht gewählt wird (kein Gameplay-Clip deckt es ab). ")
+      + "Zeiten: " + g.times.map(formatClock).join(", ");
+    wrap.appendChild(chip);
+  });
+  return wrap;
+}
+
+function convEventCounts(sentences) {
+  let total = 0, lost = 0;
+  sentences.forEach((s) => s.data.events.forEach((ev) => { total += 1; if (!ev.covered) lost += 1; }));
+  return { total, lost };
+}
+
+function updateConvSummary() {
+  let topics = 0, sentences = 0, seconds = 0, kept = 0, dropped = 0;
+  convState.topics.forEach((t) => {
+    t.sentences.forEach((s) => {
+      s.data.events.forEach((ev) => {
+        if (s.box.checked) kept += 1;
+        else if (!ev.covered) dropped += 1;
+      });
+    });
+    const picked = t.sentences.filter((s) => s.box.checked);
+    if (picked.length) topics += 1;
+    sentences += picked.length;
+    picked.forEach((s) => { seconds += convSentenceSeconds(s); });
+  });
+  let text = `${topics} Themen, ${sentences} Sätze ausgewählt (ca. ${formatClock(seconds)} Sprechzeit)`;
+  if (convState.hasEvents) text += `  ·  🎯 ${kept} Events enthalten, ${dropped} fallen weg`;
+  const el = document.getElementById("convSummary");
+  el.textContent = text;
+  el.classList.toggle("warn", convState.hasEvents && dropped > 0);
+}
+
+function refreshConvTopic(t) {
+  const picked = t.sentences.filter((s) => s.box.checked).length;
+  t.box.checked = picked === t.sentences.length && picked > 0;
+  t.box.indeterminate = picked > 0 && picked < t.sentences.length;
+  t.details.classList.toggle("off", picked === 0);
+  t.count.textContent = `${picked}/${t.sentences.length} Sätze`;
+}
+
+function setConvSelection(mode) {
+  convState.topics.forEach((t) => {
+    const on = mode === "all" || (mode === "suggested" && t.data.suggested);
+    t.sentences.forEach((s) => {
+      s.box.checked = on;
+      s.row.classList.toggle("off", !on);
+    });
+    refreshConvTopic(t);
+  });
+  updateConvSummary();
+}
+
+function openConversationReview(items) {
+  const list = document.getElementById("convTopicList");
+  list.innerHTML = "";
+  convState.topics = [];
+  convState.hasEvents = !!items.has_events;
+
+  items.topics.forEach((topic) => {
+    const details = document.createElement("details");
+    details.className = "conv-topic";
+
+    const summary = document.createElement("summary");
+    const box = document.createElement("input");
+    box.type = "checkbox";
+    const head = document.createElement("div");
+    const title = document.createElement("span");
+    title.className = "conv-title";
+    title.textContent = topic.title;
+    const badge = document.createElement("span");
+    badge.className = "conv-badge" + (topic.suggested ? " suggest" : "");
+    badge.textContent = `Score ${topic.score}${topic.suggested ? " · Vorschlag" : ""}`;
+    head.append(title, badge);
+    const meta = document.createElement("div");
+    meta.className = "conv-meta";
+    const count = document.createElement("span");
+    meta.append(`${formatClock(topic.start)} – ${formatClock(topic.end)}  ·  Humor ${topic.humor} · Interesse ${topic.interest}  ·  `, count);
+    const reason = document.createElement("div");
+    reason.className = "conv-reason";
+    reason.textContent = topic.reason;
+    summary.append(box, head, meta, reason);
+    if (convState.hasEvents) {
+      const all = convEventCounts(topic.sentences.map((s) => ({ data: s })));
+      const evLine = document.createElement("div");
+      evLine.className = "conv-reason";
+      const byClass = {};
+      topic.sentences.forEach((s) => s.events.forEach((ev) => { byClass[ev.c] = (byClass[ev.c] || 0) + 1; }));
+      const classText = Object.entries(byClass).map(([c, n]) => `${c} ${n}`).join(", ");
+      evLine.textContent = all.total
+        ? `🎯 ${all.total} Events (${classText}) – ${all.lost} davon nur hier, ${all.total - all.lost} auch in Gameplay-Clips`
+        : "🎯 keine Events in diesem Thema";
+      summary.appendChild(evLine);
+    }
+
+    const body = document.createElement("div");
+    body.className = "conv-sentences";
+    const entry = { data: topic, box, details, count, sentences: [] };
+
+    topic.sentences.forEach((sentence) => {
+      const row = document.createElement("label");
+      row.className = "conv-sentence";
+      const sBox = document.createElement("input");
+      sBox.type = "checkbox";
+      const time = document.createElement("span");
+      time.className = "conv-time";
+      time.textContent = formatClock(sentence.start);
+      const textWrap = document.createElement("div");
+      const text = document.createElement("span");
+      text.textContent = sentence.text;
+      textWrap.appendChild(text);
+      if (sentence.events.length) textWrap.appendChild(makeConvEventChips(sentence.events));
+      row.append(sBox, time, textWrap);
+      body.appendChild(row);
+
+      const s = { data: sentence, box: sBox, row };
+      entry.sentences.push(s);
+      sBox.addEventListener("change", () => {
+        row.classList.toggle("off", !sBox.checked);
+        refreshConvTopic(entry);
+        updateConvSummary();
+      });
+    });
+
+    box.addEventListener("change", () => {
+      entry.sentences.forEach((s) => {
+        s.box.checked = box.checked;
+        s.row.classList.toggle("off", !box.checked);
+      });
+      refreshConvTopic(entry);
+      updateConvSummary();
+    });
+
+    details.append(summary, body);
+    list.appendChild(details);
+    convState.topics.push(entry);
+  });
+
+  document.getElementById("convReviewHint").textContent =
+    `${items.video}: ${items.topics.length} Themen gefunden. Hake an, was in die Timeline soll – ganze Themen oder einzelne ` +
+    `Sätze (Thema aufklappen). Die Jump-Cuts werden nur über die gewählten Sätze gelegt.`;
+  setConvSelection("suggested");
+  document.getElementById("conversationReviewModal").classList.remove("hidden");
+  syncBusyOverlay();
+}
+
+function closeConversationReview() {
+  document.getElementById("conversationReviewModal").classList.add("hidden");
+  convState.topics = [];
+  syncBusyOverlay();
+}
+
+async function submitConversationReview(cancel) {
+  const selected = {};
+  convState.topics.forEach((t) => {
+    selected[t.data.id] = t.sentences.filter((s) => s.box.checked).map((s) => s.data.id);
+  });
+  const res = await apiPost("/api/conversation_review", { selected, cancel });
+  if (!res.ok) { showToast(res.error || "Auswahl konnte nicht gesendet werden.", "error"); return; }
+  closeConversationReview();
+}
+
+// ------------------------------------------------------------
 // Popup "Reihenfolge der Videos": nur bei mehreren Videos, vor dem Benennen
 // ------------------------------------------------------------
 
@@ -1213,11 +1412,13 @@ function onDone(result) {
 
 function onError(msg) {
   setBusy(false);
+  closeConversationReview();
   showToast("Fehler: " + msg, "error");
 }
 
 function onCancelled(msg) {
   setBusy(false);
+  closeConversationReview();
   onStatus("Abgebrochen");
   showToast(msg || "Vorgang abgebrochen.", "warn");
 }
@@ -1238,8 +1439,14 @@ function onMlReport(report) {
 
 function setBusy(busy) {
   state.busy = busy;
-  document.getElementById("busyOverlay").classList.toggle("hidden", !busy);
+  syncBusyOverlay();
   updateActionButtons();
+}
+
+// Lade-Kreis + Abdunkelung nur, wenn etwas laeuft UND kein Dialog auf eine Eingabe wartet
+function syncBusyOverlay() {
+  const dialogOpen = !document.getElementById("conversationReviewModal").classList.contains("hidden");
+  document.getElementById("busyOverlay").classList.toggle("hidden", !state.busy || dialogOpen);
 }
 
 // ------------------------------------------------------------

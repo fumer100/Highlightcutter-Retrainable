@@ -114,11 +114,12 @@ SETTINGS_SCHEMA = [
     ("enable_speech_to_text", "Speech-to-Text aktiv", "bool", "Audiospur transkribieren, damit das LLM Humor/Kommentare mitbewerten kann"),
     ("whisper_model_size", "Whisper-Modellgroesse", "choice", "Groesser = genauer aber langsamer (tiny/base/small/medium/large-v3)"),
     ("whisper_language", "Whisper-Sprache (leer = Auto)", "text", "Sprachcode wie 'de' oder 'en', leer lassen fuer automatische Erkennung"),
-    ("enable_conversation_mode", "Gespraechsmodus (Beta)", "bool", "Zusaetzlich zu den Gameplay-Highlights werden interessante Gespraeche/lustige Momente behalten (Transkript + LLM bewerten jeden Themenblock). Innerhalb eines Gespraechs werden Sprechpausen per Jump-Cut entfernt, ausser dort passiert etwas (YOLO-Event/Lachen). Transkribiert automatisch (Whisper) und braucht ein erreichbares LLM"),
+    ("enable_conversation_mode", "Gespraechsmodus (Beta)", "bool", "Zusaetzlich zu den Gameplay-Highlights werden Gespraeche/lustige Momente aus dem Transkript uebernommen. Das LLM fasst sie zu Themen zusammen (Titel, Score, Vorschlag), du waehlst vor dem Export, welche Themen und Saetze rein kommen. Innerhalb der Auswahl werden Sprechpausen per Jump-Cut entfernt, ausser dort passiert etwas (YOLO-Event/Lachen). Transkribiert automatisch (Whisper) und braucht ein erreichbares LLM"),
+    ("conversation_review", "Gespraech: Auswahl vor dem Export", "bool", "An: vor der finalen Timeline oeffnet sich eine Liste mit Themen und Saetzen, du waehlst aus. Aus: der LLM-Vorschlag (Score ab Vorschlags-Schwelle) wird automatisch uebernommen"),
     ("conversation_topic_gap_sec", "Gespraech: Themenwechsel-Pause (s)", "float", "Sprechpause ab dieser Laenge beendet einen Themenblock"),
     ("conversation_max_block_sec", "Gespraech: Max. Blocklaenge (s)", "float", "Laengere Bloecke werden an der groessten Pause geteilt und einzeln bewertet"),
     ("conversation_min_speech_sec", "Gespraech: Min. Sprechzeit pro Block (s)", "float", "Bloecke mit weniger gesprochener Zeit werden nicht bewertet"),
-    ("conversation_interest_threshold", "Gespraech: Mindest-Interessescore (0-100)", "float", "Bloecke mit LLM-Score darunter werden verworfen (Fuellstoff). Faellt das LLM aus, werden Gespraeche verworfen"),
+    ("conversation_interest_threshold", "Gespraech: Vorschlags-Schwelle (0-100)", "float", "Themen ab diesem LLM-Score sind im Auswahl-Dialog vorausgewaehlt (ohne Dialog: automatisch uebernommen). Faellt das LLM aus, gibt es keine Vorschlaege"),
     ("conversation_cut_gap_sec", "Gespraech: Jump-Cut ab Pause (s)", "float", "Sprechpausen ab dieser Laenge werden herausgeschnitten (nicht bei YOLO-Events/lauten Momenten)"),
     ("conversation_pad_sec", "Gespraech: Jump-Cut-Padding (s)", "float", "Wird vor/nach jedem Sprech-Stueck behalten"),
     ("conversation_loud_gap_percentile", "Gespraech: Laut-Pause Percentile", "float", "Eine Pause gilt als nicht still (z.B. Lachen ohne Text), wenn sie ueber diesem RMS-Percentile liegt"),
@@ -320,6 +321,7 @@ class Core:
         self.event_queue: "queue.Queue[dict]" = queue.Queue()
         self.cancel_event = None
         self.last_test_output = None
+        self._conv_review = None  # {"event": Event, "items": dict, "result": dict | None} solange der Auswahl-Dialog offen ist
 
     # ------------------------------------------------------------
     # Interna
@@ -327,6 +329,37 @@ class Core:
 
     def _push(self, event: str, data=None):
         self.event_queue.put({"event": event, "data": data})
+
+    def _conversation_review_for(self, cancel_event):
+        """Callback fuer den Gespraechsmodus: schickt Themen/Saetze an die Oberflaeche und blockiert
+        den Analyse-Thread, bis der Nutzer bestaetigt (oder abbricht)."""
+        def review(items: dict):
+            slot = {"event": threading.Event(), "items": items, "result": None}
+            self._conv_review = slot
+            self._push("conversationReview", items)
+            try:
+                while not slot["event"].wait(0.5):
+                    if cancel_event.is_set():
+                        raise RuntimeError("Vorgang abgebrochen.")
+                return slot["result"]
+            finally:
+                self._conv_review = None
+        return review
+
+    def submit_conversation_review(self, selected, cancel: bool = False):
+        """selected: {Themen-Index: [Satz-Indizes]} (JSON-Schluessel sind Strings)."""
+        slot = self._conv_review
+        if slot is None:
+            return {"ok": False, "error": "Es wird gerade keine Auswahl angefordert."}
+        if cancel:
+            slot["result"] = None
+        else:
+            try:
+                slot["result"] = {int(k): [int(i) for i in v] for k, v in (selected or {}).items()}
+            except (TypeError, ValueError):
+                return {"ok": False, "error": "Ungueltige Auswahl."}
+        slot["event"].set()
+        return {"ok": True}
 
     def _dm_for(self, game_name: str) -> DatasetManager:
         if game_name not in self._dataset_managers:
@@ -412,6 +445,7 @@ class Core:
             "reviewCount": review_count,
             "settingsCustomized": bool(self.current_game and get_game_settings(self.current_game)),
             "settingsSchema": self._settings_schema(),
+            "conversationReview": self._conv_review["items"] if self._conv_review else None,
         }
 
     def _settings_schema(self):
@@ -1015,6 +1049,7 @@ class Core:
                     cancel_event=cancel_event,
                     game_name=self.current_game,
                     game_context=self._dm().game.llm_context,
+                    conversation_review=self._conversation_review_for(cancel_event),
                 )
                 self._push("overallProgress", {"idx": idx, "total": total})
 
@@ -1133,6 +1168,7 @@ class Core:
                     cancel_event=cancel_event,
                     game_name=self.current_game,
                     game_context=self._dm().game.llm_context,
+                    conversation_review=self._conversation_review_for(cancel_event),
                 )
 
                 if ml_only:
@@ -1559,6 +1595,7 @@ class Core:
                         video, self.cfg, progress_cb, cancel_event, self.current_game, game_context,
                         analysis_event_classes=event_classes,
                         clip_label_prefix=f"{os.path.splitext(os.path.basename(video))[0]} - ",
+                        conversation_review=self._conversation_review_for(cancel_event),
                     ))
                     self._push("overallProgress", {"idx": idx, "total": total})
                     continue
@@ -1573,6 +1610,7 @@ class Core:
                     game_name=self.current_game,
                     game_context=game_context,
                     analysis_event_classes=event_classes,
+                    conversation_review=self._conversation_review_for(cancel_event),
                 )
                 total_clips += result["clip_count"]
                 total_top += len(result["top_clip_indices"])
@@ -2005,6 +2043,12 @@ def api_export_fcpxml():
         data.get("videos", []), data.get("timelineName") or "", data.get("timelineNames"), data.get("eventClasses"),
         bool(data.get("combine", False)),
     ))
+
+
+@app.route("/api/conversation_review", methods=["POST"])
+def api_conversation_review():
+    data = request.get_json(force=True)
+    return jsonify(core.submit_conversation_review(data.get("selected"), bool(data.get("cancel", False))))
 
 
 @app.route("/api/training_overview")

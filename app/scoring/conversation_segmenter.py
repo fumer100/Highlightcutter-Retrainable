@@ -3,17 +3,23 @@ Gespraechsmodus: interessante Gespraechs-Abschnitte aus dem Transkript finden
 und per Jump-Cut auf die gesprochenen Stellen straffen.
 
 Ablauf (alle Schnittpunkte kommen deterministisch aus den Whisper-Zeitstempeln,
-das LLM entscheidet nur, ob ein Block INTERESSANT ist):
+das LLM gibt jedem Block Titel, Scores und einen Vorschlag - ueber Rein/Raus entscheidet
+der Nutzer in einem Auswahl-Dialog, ohne Dialog gilt der Vorschlag):
 
   1. build_conversation_blocks:   Transkript -> Themenbloecke (lange Sprechpause
                                   = neuer Block, zu lange Bloecke werden an der
                                   groessten internen Pause geteilt)
-  2. score_conversation_blocks:   LLM bewertet jeden Block (Humor, Streit/Drama,
-                                  Fakt/Geschichte, Emotion) - Fuellstoff faellt raus
-  3. shape_block_spans:           Innerhalb eines behaltenen Blocks werden
-                                  Sprechpausen herausgeschnitten (Jump-Cut), ausser
-                                  dort passiert etwas (YOLO-Event / lauter Moment).
+  2. score_conversation_blocks:   LLM benennt und bewertet jeden Block (Humor, Streit/Drama,
+                                  Fakt/Geschichte, Emotion) und schlaegt vor
+  3. build_review_items /
+     apply_selection:             Themen + Saetze zur Auswahl; uebernommen werden die
+                                  gewaehlten Saetze
+  4. shape_selected_spans:        Innerhalb der gewaehlten Saetze werden Sprechpausen
+                                  herausgeschnitten (Jump-Cut), ausser dort passiert etwas
+                                  (YOLO-Event / lauter Moment).
 """
+
+import bisect
 
 import numpy as np
 
@@ -71,6 +77,8 @@ def format_conversation_log(rows: list[dict]) -> str:
             lines += [f"--- {source} ---", ""]
             current_source = source
         tag = "BEHALTEN" if row["kept"] else "verworfen"
+        if "sentences_total" in row and row["kept"]:
+            tag += f" {row['sentences_selected']}/{row['sentences_total']} Saetze"
         lines.append(f"{_fmt_clock(row['start'])} - {_fmt_clock(row['end'])}  |  {row['title']}  |  "
                      f"Score {row['score']:.0f}  [{tag}]")
         lines.append(f"    Humor {row['humor_score']:.0f}, Interesse {row['interest_score']:.0f} - {row['reason']}")
@@ -147,11 +155,13 @@ def _build_block_payload(block: dict, rms, times, loud_threshold, cfg, game_name
 
 
 def score_conversation_blocks(blocks: list[dict], rms, times, cfg, game_name=None, game_context=None):
-    """Bewertet Bloecke per LLM. Gibt (behaltene Bloecke, Log-Zeilen fuer ALLE Bloecke) zurueck;
-    behalten wird ab conversation_interest_threshold.
+    """Bewertet Bloecke per LLM (Titel, Scores, Begruendung). Gibt (ALLE bewerteten Bloecke, Log-Zeilen)
+    zurueck. Ab conversation_interest_threshold gilt ein Block als "suggested" (Vorschlag); ob er
+    wirklich rein kommt, entscheidet entweder der Nutzer (Auswahl-Dialog) oder - ohne Dialog -
+    automatisch dieser Vorschlag.
 
-    Faellt das LLM aus, werden die Bloecke verworfen (Fail-Closed): bei langen
-    Aufnahmen wuerde "alles Gesprochene behalten" das Highlight-Video fluten.
+    Faellt das LLM aus, ist kein Block ein Vorschlag (Fail-Closed): bei langen Aufnahmen wuerde
+    "alles Gesprochene behalten" das Highlight-Video fluten.
     """
     if not blocks:
         return [], []
@@ -170,7 +180,7 @@ def score_conversation_blocks(blocks: list[dict], rms, times, cfg, game_name=Non
         fallback_score=0.0,
     )
 
-    kept = []
+    scored_blocks = []
     rows = []
     for block, r in zip(blocks, results):
         scored = dict(block)
@@ -179,20 +189,126 @@ def score_conversation_blocks(blocks: list[dict], rms, times, cfg, game_name=Non
         scored["interest_score"] = r["interest_score"]
         scored["reason"] = r["reason"]
         scored["title"] = r.get("title") or "(ohne Titel)"
-        keep = r["score"] >= cfg.conversation_interest_threshold
+        scored["suggested"] = r["score"] >= cfg.conversation_interest_threshold
         rows.append({
             "start": block["start"], "end": block["end"], "title": scored["title"],
             "score": r["score"], "humor_score": r["humor_score"], "interest_score": r["interest_score"],
-            "reason": r["reason"], "kept": keep,
+            "reason": r["reason"], "kept": scored["suggested"],
         })
-        print(f"  [Gespraech] {'BEHALTEN' if keep else 'VERWORFEN'} score={r['score']:.0f} "
+        print(f"  [Gespraech] {'VORSCHLAG' if scored['suggested'] else 'kein Vorschlag'} score={r['score']:.0f} "
               f"(humor={r['humor_score']:.0f}, interesse={r['interest_score']:.0f}) "
               f"{block['start']:.1f}s -> {block['end']:.1f}s - {scored['title']} - {r['reason']}")
-        if keep:
-            kept.append(scored)
+        scored_blocks.append(scored)
 
-    print(f"[Gespraech] {len(kept)}/{len(blocks)} Bloecke behalten (Mindest-Score {cfg.conversation_interest_threshold}).")
-    return kept, rows
+    suggested = sum(1 for b in scored_blocks if b["suggested"])
+    print(f"[Gespraech] {suggested}/{len(blocks)} Bloecke als Vorschlag (Score >= {cfg.conversation_interest_threshold}).")
+    return scored_blocks, rows
+
+
+def group_events(detections: dict, gap_sec: float) -> list[tuple[float, str]]:
+    """Fasst YOLO-Einzeltreffer zu Ereignissen zusammen: Treffer derselben Klasse mit <= gap_sec Abstand
+    zaehlen als EIN Ereignis (Zeitpunkt = erster Treffer). detections: {Zeit: {Klassennamen}}."""
+    per_class: dict[str, list[float]] = {}
+    for t, names in detections.items():
+        for name in names:
+            per_class.setdefault(name, []).append(t)
+
+    events: list[tuple[float, str]] = []
+    for name, times in per_class.items():
+        last = None
+        for t in sorted(times):
+            if last is None or t - last > gap_sec:
+                events.append((t, name))
+            last = t
+    return sorted(events)
+
+
+def build_review_items(blocks: list[dict], video_name: str, events: list | None = None,
+                       action_windows: list | None = None) -> dict:
+    """Auswahl-Daten fuer die Oberflaeche (JSON-tauglich): Themen mit ihren Saetzen.
+    Ein "Satz" ist ein Whisper-Segment; seine id ist der Index im Block.
+
+    events: Ergebnis von group_events (YOLO-Ereignisse). Pro Satz werden die Ereignisse im Zeitbereich
+    mitgegeben; "covered" = liegt in einem Gameplay-Fenster (action_windows), faellt also auch dann nicht
+    weg, wenn der Satz abgewaehlt wird."""
+    events = events or []
+    event_times = [t for t, _ in events]
+    windows = [(w["start"], w["end"]) for w in (action_windows or [])]
+
+    def events_in(start: float, end: float) -> list[dict]:
+        lo = bisect.bisect_left(event_times, start)
+        hi = bisect.bisect_right(event_times, end)
+        return [
+            {"t": round(t, 2), "c": name, "covered": any(a <= t <= b for a, b in windows)}
+            for t, name in events[lo:hi]
+        ]
+
+    topics = []
+    for t_idx, block in enumerate(blocks):
+        sentences = []
+        for s_idx, seg in enumerate(block["segments"]):
+            sentences.append({"id": s_idx, "start": round(seg.start, 2), "end": round(seg.end, 2),
+                              "text": seg.text, "events": events_in(seg.start, seg.end)})
+        topics.append({
+            "id": t_idx,
+            "title": block["title"],
+            "start": round(block["start"], 2),
+            "end": round(block["end"], 2),
+            "score": round(block["score"]),
+            "humor": round(block["humor_score"]),
+            "interest": round(block["interest_score"]),
+            "reason": block["reason"],
+            "suggested": block["suggested"],
+            "sentences": sentences,
+        })
+    return {"video": video_name, "has_events": bool(events), "topics": topics}
+
+
+def apply_selection(blocks: list[dict], selection: dict | None, rows: list[dict]) -> list[dict]:
+    """Legt je Block die gewaehlten Saetze fest ("selected" = sortierte Segment-Indizes) und gibt nur
+    Bloecke mit mindestens einem gewaehlten Satz zurueck. selection: {Block-Index: [Satz-Indizes]};
+    None = kein Dialog, dann gilt der LLM-Vorschlag (alle Saetze der vorgeschlagenen Bloecke).
+    Aktualisiert die Log-Zeilen (kept + Satzanzahl) passend zur Auswahl."""
+    result = []
+    for t_idx, (block, row) in enumerate(zip(blocks, rows)):
+        total = len(block["segments"])
+        if selection is None:
+            chosen = list(range(total)) if block["suggested"] else []
+        else:
+            chosen = sorted({i for i in selection.get(t_idx, []) if 0 <= i < total})
+        row["kept"] = bool(chosen)
+        row["sentences_total"] = total
+        row["sentences_selected"] = len(chosen)
+        if chosen:
+            result.append({**block, "selected": chosen})
+
+    chosen_sentences = sum(len(b["selected"]) for b in result)
+    print(f"[Gespraech] Auswahl: {len(result)}/{len(blocks)} Themen, {chosen_sentences} Saetze uebernommen.")
+    return result
+
+
+def shape_selected_spans(block: dict, rms, times, trigger_times, cfg, video_duration: float) -> list[tuple[float, float]]:
+    """Jump-Cuts nur ueber die gewaehlten Saetze. Zusammenhaengende Folgen gewaehlter Saetze werden
+    einzeln geformt: abgewaehlte Saetze dazwischen bleiben draussen, auch wenn in ihrer Luecke
+    ein YOLO-Event liegt (das wuerde sonst die Pause "kleben" und den Satz mit hineinziehen)."""
+    chosen = block["selected"]
+    runs: list[list[int]] = []
+    for idx in chosen:
+        if runs and idx == runs[-1][-1] + 1:
+            runs[-1].append(idx)
+        else:
+            runs.append([idx])
+
+    spans: list[tuple[float, float]] = []
+    for run in runs:
+        segs = [block["segments"][i] for i in run]
+        sub = {"start": segs[0].start, "end": segs[-1].end, "segments": segs}
+        for s, e in shape_block_spans(sub, rms, times, trigger_times, cfg, video_duration):
+            if spans and s <= spans[-1][1]:
+                spans[-1] = (spans[-1][0], max(spans[-1][1], e))
+            else:
+                spans.append((s, e))
+    return spans
 
 
 def shape_block_spans(

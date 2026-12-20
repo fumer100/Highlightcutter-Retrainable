@@ -72,10 +72,13 @@ if str(_PROJECT_ROOT) not in sys.path:
 
 from app.scoring.transcriber import transcribe_audio
 from app.scoring.conversation_segmenter import (
+    apply_selection,
     build_conversation_blocks,
+    build_review_items,
     format_conversation_log,
+    group_events,
     score_conversation_blocks,
-    shape_block_spans,
+    shape_selected_spans,
 )
 from app.scoring.worthiness_scorer import score_windows as _llm_score_windows
 from app.export.fcpxml_exporter import build_fcpxml, build_fcpxml_combined
@@ -180,10 +183,11 @@ class Config:
 
     # --- Gespraechsmodus (ruhige, aber interessante Gespraeche; braucht Whisper + LLM, nur Solo-Pipeline) ---
     enable_conversation_mode: bool = False
+    conversation_review: bool = True  # Themen/Saetze vor dem Export in der Oberflaeche auswaehlen (aus = LLM-Vorschlag gilt automatisch)
     conversation_topic_gap_sec: float = 6.0  # so lange Sprechpause = Thema zuende, neuer Block
     conversation_max_block_sec: float = 90.0  # laengere Bloecke werden an der groessten Pause geteilt (fuer die LLM-Bewertung)
     conversation_min_speech_sec: float = 4.0  # Bloecke mit weniger Gesprochenem werden gar nicht erst bewertet
-    conversation_interest_threshold: float = 60.0  # Mindest-LLM-Score (0-100), sonst fliegt der Block raus
+    conversation_interest_threshold: float = 60.0  # ab diesem LLM-Score (0-100) ist ein Thema ein Vorschlag (im Dialog vorausgewaehlt; ohne Dialog automatisch uebernommen)
     conversation_cut_gap_sec: float = 1.0  # Sprechpausen ab dieser Laenge werden per Jump-Cut entfernt
     conversation_pad_sec: float = 0.25  # bleibt vor/nach jedem Sprech-Stueck erhalten
     conversation_loud_gap_percentile: float = 90.0  # Pause ist "nicht still" (Lachen etc.), wenn sie ueber diesem RMS-Percentile liegt ...
@@ -1109,7 +1113,7 @@ def cut_and_concat(
 
 def _analyze_segments(video_path: str, cfg: Config, progress_callback=None, cancel_event=None,
                        game_name: str | None = None, game_context: dict | None = None,
-                       analysis_event_classes: list | None = None) -> dict:
+                       analysis_event_classes: list | None = None, conversation_review=None) -> dict:
     """
     Gemeinsame Erkennungs-/Scoring-/Trimming-Pipeline (Phase A-E + Stufe 2/3),
     OHNE das Video zu schneiden. Wird von process_video() (schneidet
@@ -1119,6 +1123,9 @@ def _analyze_segments(video_path: str, cfg: Config, progress_callback=None, canc
     analysis_event_classes: nur diese YOLO-Klassen zaehlen als Trigger/Luecken-Anker der Analyse
     (None = alle). "yolo_event_times" im Ergebnis bleibt davon unberuehrt und enthaelt immer alle Events.
 
+    conversation_review: optional, nur Gespraechsmodus. Callable(items: dict) -> {Themen-Index: [Satz-Indizes]}
+    (oder None = abgebrochen); blockiert, bis der Nutzer Themen/Saetze gewaehlt hat. Ohne Callback (oder mit
+    cfg.conversation_review=False) gilt automatisch der LLM-Vorschlag.
     Gibt ein dict zurueck: yolo_event_times, all_segments, intro_metadata,
     timeline_rows, final_timeline_rows, log_text.
     """
@@ -1241,11 +1248,24 @@ def _analyze_segments(video_path: str, cfg: Config, progress_callback=None, canc
             if not transcript_segments:
                 print("[Gespraech] Kein Transkript vorhanden - Gespraechsmodus uebersprungen.")
             else:
-                conversation_blocks, conversation_rows = score_conversation_blocks(
+                scored_blocks, conversation_rows = score_conversation_blocks(
                     build_conversation_blocks(transcript_segments, cfg),
                     rms, times, cfg, game_name=game_name, game_context=game_context,
                 )
                 empty_result["conversation_rows"] = conversation_rows
+
+                selection = None
+                if scored_blocks and cfg.conversation_review and conversation_review is not None:
+                    print("[Gespraech] Warte auf deine Themen-/Satz-Auswahl in der Oberflaeche ...")
+                    review_events = group_events(
+                        {t: names for t, names in detections.items() if t in trigger_times},
+                        cfg.ml_event_group_gap_sec,
+                    )
+                    selection = conversation_review(build_review_items(
+                        scored_blocks, os.path.basename(video_path), review_events, merged_windows))
+                    if selection is None or (cancel_event is not None and cancel_event.is_set()):
+                        raise RuntimeError("Vorgang abgebrochen.")
+                conversation_blocks = apply_selection(scored_blocks, selection, conversation_rows)
 
         if not merged_windows and not conversation_blocks:
             print("Keine Action-Fenster und keine interessanten Gespraeche uebrig.")
@@ -1286,7 +1306,7 @@ def _analyze_segments(video_path: str, cfg: Config, progress_callback=None, canc
         action_segment_count = len(records)
 
         for b_idx, block in enumerate(conversation_blocks, start=1):
-            spans = shape_block_spans(block, rms, times, trigger_times, cfg, duration)
+            spans = shape_selected_spans(block, rms, times, trigger_times, cfg, duration)
             conv_info = {
                 "worthiness_score": block["score"],
                 "humor_score": block["humor_score"],
@@ -1515,7 +1535,8 @@ def _write_report_files(output_path: str, log_text: str, timeline_rows: list, fi
 
 
 def process_video(video_path: str, output_path: str, cfg: Config, progress_callback=None, cancel_event=None,
-                   game_name: str | None = None, game_context: dict | None = None) -> dict:
+                   game_name: str | None = None, game_context: dict | None = None,
+                   conversation_review=None) -> dict:
     """
     progress_callback(phase: str, percent: float) wird optional bei
     den wichtigsten Phasen aufgerufen:
@@ -1529,7 +1550,8 @@ def process_video(video_path: str, output_path: str, cfg: Config, progress_callb
     LLM-Scoring (cfg.scoring_mode == "llm"). Ohne diese Angaben bewertet das
     LLM ohne Spiel-Kontext.
     """
-    analysis = _analyze_segments(video_path, cfg, progress_callback, cancel_event, game_name, game_context)
+    analysis = _analyze_segments(video_path, cfg, progress_callback, cancel_event, game_name, game_context,
+                                 conversation_review=conversation_review)
 
     result = {
         "yolo_event_times": analysis["yolo_event_times"],
@@ -1560,6 +1582,7 @@ def export_fcpxml_timeline(
     game_context: dict | None = None,
     top_marker_count: int = 5,
     analysis_event_classes: list | None = None,
+    conversation_review=None,
 ) -> dict:
     """
     Erstellt eine FCPXML-Timeline (DaVinci Resolve importierbar) aus denselben
@@ -1568,9 +1591,11 @@ def export_fcpxml_timeline(
     Originalvideo. Die Top-N Clips (nach LLM-Wertigkeitsscore, sonst nach dem
     Heuristik-Score) bekommen einen roten Marker in der Clip-Mitte.
     analysis_event_classes: nur diese YOLO-Event-Klassen loesen Clips aus (None = alle).
+    conversation_review: siehe _analyze_segments (Auswahl-Dialog im Gespraechsmodus).
     """
     source = analyze_fcpxml_source(video_path, cfg, progress_callback, cancel_event, game_name, game_context,
-                                   top_marker_count, analysis_event_classes)
+                                   top_marker_count, analysis_event_classes,
+                                   conversation_review=conversation_review)
     analysis = source["analysis"]
 
     result = {
@@ -1626,6 +1651,7 @@ def analyze_fcpxml_source(
     top_marker_count: int = 5,
     analysis_event_classes: list | None = None,
     clip_label_prefix: str = "",
+    conversation_review=None,
 ) -> dict:
     """
     Analysiert EIN Video und liefert alles, was fuer die FCPXML-Timeline noetig ist (ohne etwas zu
@@ -1634,7 +1660,7 @@ def analyze_fcpxml_source(
     clip_label_prefix: optionaler Praefix der Clip-Namen (z.B. Videoname in der Kombi-Timeline).
     """
     analysis = _analyze_segments(video_path, cfg, progress_callback, cancel_event, game_name, game_context,
-                                 analysis_event_classes)
+                                 analysis_event_classes, conversation_review=conversation_review)
     source = {
         "video_path": video_path,
         "analysis": analysis,

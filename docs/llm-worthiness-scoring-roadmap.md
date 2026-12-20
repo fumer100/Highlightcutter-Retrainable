@@ -661,7 +661,16 @@ Umgesetzt in `app/scoring/conversation_segmenter.py` + `_analyze_segments`:
 - **Zusammenspiel mit Action:** Action-Fenster (Pre-/Post-Buffer wie bisher) und Gespraechs-
   Segmente werden auf einer Zeitachse vereinigt (`merge_segment_records`); direkt angrenzendes
   Reden verschmilzt mit dem Gunfight, Jump-Cuts innerhalb des Gespraechs bleiben bestehen.
-- **Fail-Closed:** Ist das LLM nicht erreichbar, werden Gespraechs-Bloecke verworfen (statt alles
-  Gesprochene zu behalten). Action-Fenster verhalten sich unveraendert (Fail-Open).
+- **Fail-Closed:** Ist das LLM nicht erreichbar, gibt es keine Vorschlaege (statt alles
+  Gesprochene vorzuwaehlen). Action-Fenster verhalten sich unveraendert (Fail-Open).
 - Funktioniert auch mit `scoring_mode="legacy"`; das Transkript wird pro Video gecacht (`cache/transcripts`).
 - Export: `point_types` enthaelt `conversation`, `_metadata.json` hat `conversation_score`/`conversation_reason`.
+- **Auswahl-Dialog statt Auto-Entscheidung (`conversation_review`, Standard an):** Das LLM entscheidet
+  nicht mehr ueber Rein/Raus, sondern liefert nur Titel, Scores und einen Vorschlag
+  (`conversation_interest_threshold`). Vor der finalen Timeline pausiert die Analyse; die Web-UI zeigt
+  Themen mit ihren Saetzen (Whisper-Segmente), du waehlst Themen oder einzelne Saetze
+  (`POST /api/conversation_review`). Jump-Cuts laufen nur ueber die gewaehlten Saetze
+  (`shape_selected_spans`); abgewaehlte Saetze bleiben auch dann draussen, wenn in ihrer Luecke ein
+  YOLO-Event liegt. Mit `conversation_review=False` (oder ohne UI, z.B. CLI) gilt der Vorschlag automatisch.
+  Bei mehreren Videos erscheint der Dialog pro Video, sobald dessen Analyse soweit ist.
+  `_gespraeche.txt` zeigt die tatsaechliche Auswahl (`BEHALTEN 8/12 Saetze`).

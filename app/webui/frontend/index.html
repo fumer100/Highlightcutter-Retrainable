@@ -46,6 +46,26 @@
   </div>
 </div>
 
+<div id="conversationReviewModal" class="modal hidden">
+  <div class="modal-content timelines-modal conv-modal">
+    <h2>💬 Gespräche auswählen</h2>
+    <p id="convReviewHint" class="modal-hint"></p>
+    <div class="conv-toolbar">
+      <button id="convSuggestedBtn" class="btn btn-outline" title="Nur die Themen, die das LLM vorschlägt">Vorschläge</button>
+      <button id="convAllBtn" class="btn btn-outline">Alle</button>
+      <button id="convNoneBtn" class="btn btn-outline">Keine</button>
+      <span class="modal-spacer"></span>
+      <span id="convSummary" class="conv-summary"></span>
+    </div>
+    <div id="convTopicList" class="conv-topic-list"></div>
+    <div class="modal-actions">
+      <button id="convCancelBtn" class="btn btn-outline" title="Bricht den gesamten Vorgang ab">Abbrechen</button>
+      <span class="modal-spacer"></span>
+      <button id="convConfirmBtn" class="btn btn-primary">Weiter mit Auswahl</button>
+    </div>
+  </div>
+</div>
+
 <div id="infoTip" class="info-tip-popup hidden" role="tooltip"></div>
 
 <div id="toastContainer" class="toast-container"></div>
