@@ -56,11 +56,18 @@ def _chunked(items: list, size: int):
         yield i, items[i:i + size]
 
 
-def _fallback_results(count: int) -> list[dict]:
+def _fallback_results(count: int, score: float = _FALLBACK_SCORE) -> list[dict]:
+    reason = _FALLBACK_REASON if score >= 50 else "LLM-Scoring nicht verfuegbar (Ollama nicht erreichbar/Fehler) - Eintrag verworfen."
     return [
-        {"score": _FALLBACK_SCORE, "humor_score": 0.0, "interest_score": 0.0, "reason": _FALLBACK_REASON}
+        {"score": score, "humor_score": 0.0, "interest_score": 0.0, "reason": reason}
         for _ in range(count)
     ]
+
+
+def _normalize_base_url(base_url: str) -> str:
+    """Ollamas OpenAI-kompatible Schnittstelle liegt unter /v1; ohne den Suffix liefert der Server 404."""
+    base_url = (base_url or _DEFAULT_OLLAMA_URL).strip().rstrip("/")
+    return base_url if base_url.endswith("/v1") else base_url + "/v1"
 
 
 def _ollama_reachable(base_url: str) -> bool:
@@ -87,7 +94,8 @@ def _extract_json(text: str) -> dict:
     return json.loads(text)
 
 
-def _call_llm(client, model: str, payloads: list[dict]) -> list[dict]:
+def _call_llm(client, model: str, payloads: list[dict], system_prompt: str = _SYSTEM_PROMPT,
+              fallback_score: float = _FALLBACK_SCORE) -> list[dict]:
     user_content = json.dumps({"windows": payloads}, ensure_ascii=False)
 
     response = client.chat.completions.create(
@@ -95,7 +103,7 @@ def _call_llm(client, model: str, payloads: list[dict]) -> list[dict]:
         temperature=0,
         response_format={"type": "json_object"},
         messages=[
-            {"role": "system", "content": _SYSTEM_PROMPT},
+            {"role": "system", "content": system_prompt},
             {"role": "user", "content": user_content},
         ],
     )
@@ -105,10 +113,11 @@ def _call_llm(client, model: str, payloads: list[dict]) -> list[dict]:
 
     def _parse_entry(entry: dict) -> dict:
         return {
-            "score": float(entry.get("score", _FALLBACK_SCORE)),
+            "score": float(entry.get("score", fallback_score)),
             "humor_score": float(entry.get("humor_score", 0.0)),
             "interest_score": float(entry.get("interest_score", 0.0)),
             "reason": str(entry.get("reason", "")).strip() or "(keine Begruendung)",
+            "title": str(entry.get("title", "")).strip(),
         }
 
     # Lokale Modelle (z.B. llama3.1:8b) halten das "index"-Feld bei groesseren
@@ -149,7 +158,7 @@ def _call_llm(client, model: str, payloads: list[dict]) -> list[dict]:
             results.append(fallback_entry)
         else:
             results.append({
-                "score": _FALLBACK_SCORE,
+                "score": fallback_score,
                 "humor_score": 0.0,
                 "interest_score": 0.0,
                 "reason": "LLM-Antwort fuer dieses Fenster fehlte/ungueltig - Fallback.",
@@ -163,6 +172,8 @@ def score_windows(
     batch_size: int = 10,
     provider: str = "ollama",
     ollama_base_url: str = _DEFAULT_OLLAMA_URL,
+    system_prompt: str = _SYSTEM_PROMPT,
+    fallback_score: float = _FALLBACK_SCORE,
 ) -> list[dict]:
     """
     payloads: Liste strukturierter Fenster-Beschreibungen (siehe
@@ -170,6 +181,11 @@ def score_windows(
 
     provider: "ollama" (Standard, komplett lokal, kein API-Key noetig) oder
     "openai" (Cloud, benoetigt OPENAI_API_KEY als Umgebungsvariable).
+
+    system_prompt/fallback_score: erlauben anderen Bewertern (z.B. Gespraechs-
+    modus) dasselbe Transport-/JSON-Muster zu nutzen. fallback_score ist der
+    Score, wenn das LLM nicht verfuegbar ist (100 = behalten/Fail-Open,
+    0 = verwerfen).
 
     Rueckgabe: Liste GLEICHER Laenge/Reihenfolge mit
     {"score", "humor_score", "interest_score", "reason"}.
@@ -181,19 +197,21 @@ def score_windows(
         from openai import OpenAI
     except ImportError:
         print("[Scoring] Paket 'openai' nicht installiert - LLM-Scoring uebersprungen.")
-        return _fallback_results(len(payloads))
+        return _fallback_results(len(payloads), fallback_score)
 
     if provider == "openai":
         api_key = os.environ.get("OPENAI_API_KEY")
         if not api_key:
-            print("[Scoring] Kein OPENAI_API_KEY gesetzt - LLM-Scoring uebersprungen (Fail-Open, alle Fenster behalten).")
-            return _fallback_results(len(payloads))
+            print("[Scoring] Kein OPENAI_API_KEY gesetzt - LLM-Scoring uebersprungen (Fallback-Score "
+                  f"{fallback_score:.0f}).")
+            return _fallback_results(len(payloads), fallback_score)
         client = OpenAI(api_key=api_key)
     else:
+        ollama_base_url = _normalize_base_url(ollama_base_url)
         if not _ollama_reachable(ollama_base_url):
             print(f"[Scoring] Ollama-Server unter {ollama_base_url} nicht erreichbar "
-                  f"(ist 'ollama serve' / die Ollama-App gestartet?) - Fallback, alle Fenster behalten.")
-            return _fallback_results(len(payloads))
+                  f"(ist 'ollama serve' / die Ollama-App gestartet?) - Fallback-Score {fallback_score:.0f}.")
+            return _fallback_results(len(payloads), fallback_score)
         # Ollamas OpenAI-kompatible Schnittstelle ignoriert den API-Key inhaltlich,
         # verlangt aber einen nicht-leeren String.
         client = OpenAI(base_url=ollama_base_url, api_key="ollama-local")
@@ -202,10 +220,10 @@ def score_windows(
 
     for offset, chunk in _chunked(payloads, max(1, batch_size)):
         try:
-            chunk_results = _call_llm(client, llm_model, chunk)
+            chunk_results = _call_llm(client, llm_model, chunk, system_prompt, fallback_score)
         except Exception as e:
             print(f"[Scoring] LLM-Aufruf fehlgeschlagen ({e}) - Fallback fuer dieses Batch.")
-            chunk_results = _fallback_results(len(chunk))
+            chunk_results = _fallback_results(len(chunk), fallback_score)
 
         for i, r in enumerate(chunk_results):
             results[offset + i] = r

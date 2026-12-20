@@ -71,6 +71,12 @@ if str(_PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(_PROJECT_ROOT))
 
 from app.scoring.transcriber import transcribe_audio
+from app.scoring.conversation_segmenter import (
+    build_conversation_blocks,
+    format_conversation_log,
+    score_conversation_blocks,
+    shape_block_spans,
+)
 from app.scoring.worthiness_scorer import score_windows as _llm_score_windows
 from app.export.fcpxml_exporter import build_fcpxml, build_fcpxml_combined
 from app.export.combine import find_format_mismatch, merge_reports
@@ -171,6 +177,17 @@ class Config:
     enable_speech_to_text: bool = False
     whisper_model_size: str = "small"  # tiny|base|small|medium|large-v3
     whisper_language: str | None = None  # None = Auto-Erkennung
+
+    # --- Gespraechsmodus (ruhige, aber interessante Gespraeche; braucht Whisper + LLM, nur Solo-Pipeline) ---
+    enable_conversation_mode: bool = False
+    conversation_topic_gap_sec: float = 6.0  # so lange Sprechpause = Thema zuende, neuer Block
+    conversation_max_block_sec: float = 90.0  # laengere Bloecke werden an der groessten Pause geteilt (fuer die LLM-Bewertung)
+    conversation_min_speech_sec: float = 4.0  # Bloecke mit weniger Gesprochenem werden gar nicht erst bewertet
+    conversation_interest_threshold: float = 60.0  # Mindest-LLM-Score (0-100), sonst fliegt der Block raus
+    conversation_cut_gap_sec: float = 1.0  # Sprechpausen ab dieser Laenge werden per Jump-Cut entfernt
+    conversation_pad_sec: float = 0.25  # bleibt vor/nach jedem Sprech-Stueck erhalten
+    conversation_loud_gap_percentile: float = 90.0  # Pause ist "nicht still" (Lachen etc.), wenn sie ueber diesem RMS-Percentile liegt ...
+    conversation_loud_gap_ratio: float = 0.3  # ... und zwar in mindestens diesem Anteil der Pause
 
     # --- ML-Pipeline (Frame-Extraktion + Vorlabeln fuer Retraining) ---
     ml_event_group_gap_sec: float = 0.5  # Erkennungen mit kleinerem Abstand zaehlen als EIN Event
@@ -727,6 +744,32 @@ def score_and_filter_windows(
     return kept
 
 
+def merge_segment_records(records: list[dict], merge_gap_sec: float) -> list[dict]:
+    """
+    Fuehrt Action- und Gespraechs-Segmente auf einer Zeitachse zusammen. Ueberlappende Segmente
+    verschmelzen immer; ein Action- und ein Gespraechs-Segment auch bei Abstand <= merge_gap_sec
+    (z.B. Reden direkt vor/nach dem Gunfight). Zwei Segmente derselben Art verschmelzen NICHT
+    bei kleinem Abstand - sonst wuerden die Jump-Cuts zwischen Sprechpausen wieder zugeklebt.
+    """
+    merged: list[dict] = []
+    for rec in sorted(records, key=lambda r: r["seg"][0]):
+        if merged:
+            last = merged[-1]
+            same_kind = last["kinds"] == rec["kinds"] and len(rec["kinds"]) == 1
+            allowed_gap = 0.0 if same_kind else merge_gap_sec
+            overlaps = rec["seg"][0] < last["seg"][1] if same_kind else rec["seg"][0] <= last["seg"][1] + allowed_gap
+            if overlaps:
+                last["seg"] = (last["seg"][0], max(last["seg"][1], rec["seg"][1]))
+                last["origin"] = last["origin"] + " || " + rec["origin"]
+                last["kinds"] = last["kinds"] | rec["kinds"]
+                # Action-Score hat Vorrang, der Gespraechs-Score bleibt separat erhalten
+                last["score_info"] = last["score_info"] or rec["score_info"]
+                last["conv_info"] = last["conv_info"] or rec["conv_info"]
+                continue
+        merged.append({**rec, "kinds": set(rec["kinds"])})
+    return merged
+
+
 # ----------------------------------------------------------------------
 # Stufe 2: Interne Lücken entfernen (identisch zum linearen Skript)
 # ----------------------------------------------------------------------
@@ -1108,6 +1151,7 @@ def _analyze_segments(video_path: str, cfg: Config, progress_callback=None, canc
         "timeline_rows": [],
         "final_timeline_rows": [],
         "log_text": "",
+        "conversation_rows": [],
     }
 
     try:
@@ -1143,41 +1187,45 @@ def _analyze_segments(video_path: str, cfg: Config, progress_callback=None, canc
             progress_callback("Audio-Analyse", 100.0)
 
         # --- Phase A: Punkte sammeln ---
+        conversation_on = cfg.enable_conversation_mode
         points = collect_trigger_points(rms, times, cfg, trigger_times)
 
+        merged_windows = []
         if not points:
             print("Keine Trigger-Punkte gefunden.")
+        else:
+            # --- Phase B: Clustering ---
+            clusters = cluster_points(points, cfg)
+
+            # --- Phase C: Fenster pro Cluster ---
+            windows = build_windows_from_clusters(clusters, rms, times, cfg)
+
+            if not windows:
+                print("Keine Fenster nach Filterung uebrig.")
+            else:
+                # --- Phase D: Merge ---
+                merged_windows = merge_windows(windows, cfg.merge_gap_sec)
+
+        if not merged_windows and not conversation_on:
             return empty_result
 
-        # --- Phase B: Clustering ---
-        clusters = cluster_points(points, cfg)
+        # --- Transkript (fuer LLM-Scoring und/oder Gespraechsmodus) ---
+        transcript_segments = []
+        if conversation_on or (cfg.scoring_mode == "llm" and cfg.enable_speech_to_text):
+            if progress_callback is not None:
+                progress_callback("Transkription", 0.0)
+            transcript_segments = transcribe_audio(
+                video_path,
+                model_size=cfg.whisper_model_size,
+                language=cfg.whisper_language,
+                progress_callback=progress_callback,
+                cancel_event=cancel_event,
+            )
+            if cancel_event is not None and cancel_event.is_set():
+                raise RuntimeError("Vorgang abgebrochen.")
 
-        # --- Phase C: Fenster pro Cluster ---
-        windows = build_windows_from_clusters(clusters, rms, times, cfg)
-
-        if not windows:
-            print("Keine Fenster nach Filterung uebrig.")
-            return empty_result
-
-        # --- Phase D: Merge ---
-        merged_windows = merge_windows(windows, cfg.merge_gap_sec)
-
-        # --- Phase E: LLM-Wertigkeits-Scoring (optional) ---
-        if cfg.scoring_mode == "llm":
-            transcript_segments = []
-            if cfg.enable_speech_to_text:
-                if progress_callback is not None:
-                    progress_callback("Transkription", 0.0)
-                transcript_segments = transcribe_audio(
-                    video_path,
-                    model_size=cfg.whisper_model_size,
-                    language=cfg.whisper_language,
-                    progress_callback=progress_callback,
-                    cancel_event=cancel_event,
-                )
-                if cancel_event is not None and cancel_event.is_set():
-                    raise RuntimeError("Vorgang abgebrochen.")
-
+        # --- Phase E: LLM-Wertigkeits-Scoring der Action-Fenster (optional) ---
+        if cfg.scoring_mode == "llm" and merged_windows:
             merged_windows = score_and_filter_windows(
                 merged_windows, rms, times, transcript_segments, cfg,
                 game_name=game_name, game_context=game_context,
@@ -1185,12 +1233,26 @@ def _analyze_segments(video_path: str, cfg: Config, progress_callback=None, canc
 
             if not merged_windows:
                 print("Nach Wertigkeits-Scoring keine Fenster mehr uebrig.")
-                return empty_result
 
-        # --- Stufe 2: interne Luecken pro Fenster entfernen ---
-        all_segments = []
-        segment_origin = []
-        segment_scores = []
+        # --- Phase G: Gespraechs-Bloecke (optional, zusaetzlich zu den Action-Fenstern) ---
+        conversation_blocks = []
+        conversation_rows = []
+        if conversation_on:
+            if not transcript_segments:
+                print("[Gespraech] Kein Transkript vorhanden - Gespraechsmodus uebersprungen.")
+            else:
+                conversation_blocks, conversation_rows = score_conversation_blocks(
+                    build_conversation_blocks(transcript_segments, cfg),
+                    rms, times, cfg, game_name=game_name, game_context=game_context,
+                )
+                empty_result["conversation_rows"] = conversation_rows
+
+        if not merged_windows and not conversation_blocks:
+            print("Keine Action-Fenster und keine interessanten Gespraeche uebrig.")
+            return empty_result
+
+        # --- Stufe 2: interne Luecken pro Fenster entfernen (Action) / Jump-Cuts (Gespraech) ---
+        records = []
 
         for w_idx, w in enumerate(merged_windows, start=1):
             clip = (w["start"], w["end"])
@@ -1213,35 +1275,62 @@ def _analyze_segments(video_path: str, cfg: Config, progress_callback=None, canc
                                   f"{w['score_reason']}")
 
             for sub_idx, seg in enumerate(sub_segments, start=1):
-                all_segments.append(seg)
                 if len(sub_segments) > 1:
                     origin = (f"Fenster #{w_idx} ({fmt_time(clip[0])}-{fmt_time(clip[1])}), "
                                f"Teil {sub_idx}/{len(sub_segments)} (Stufe 2 gesplittet) || {phase_reason}")
                 else:
                     origin = f"Fenster #{w_idx} ({fmt_time(clip[0])}-{fmt_time(clip[1])}) || {phase_reason}"
-                segment_origin.append(origin)
-                segment_scores.append(score_info)
+                records.append({"seg": seg, "origin": origin, "score_info": score_info,
+                                "kinds": {"action"}, "conv_info": None})
 
-        print(f"\n[Stufe 2] Insgesamt {len(all_segments)} Segmente nach Luecken-Entfernung "
-              f"(vorher {len(merged_windows)} Fenster).")
+        action_segment_count = len(records)
+
+        for b_idx, block in enumerate(conversation_blocks, start=1):
+            spans = shape_block_spans(block, rms, times, trigger_times, cfg, duration)
+            conv_info = {
+                "worthiness_score": block["score"],
+                "humor_score": block["humor_score"],
+                "interest_score": block["interest_score"],
+                "reason": block["reason"],
+            }
+            for span_idx, seg in enumerate(spans, start=1):
+                origin = (f"Gespraech #{b_idx} ({fmt_time(block['start'])}-{fmt_time(block['end'])}), "
+                           f"Teil {span_idx}/{len(spans)} (Jump-Cuts auf Sprechpausen) || "
+                           f"LLM-Score: {block['score']:.0f} (Humor {block['humor_score']:.0f}, "
+                           f"Interesse {block['interest_score']:.0f}) - {block['reason']}")
+                records.append({"seg": seg, "origin": origin, "score_info": None,
+                                "kinds": {"conversation"}, "conv_info": conv_info})
+
+        records = merge_segment_records(records, cfg.merge_gap_sec)
+
+        print(f"\n[Stufe 2] Insgesamt {len(records)} Segmente nach Luecken-Entfernung/Jump-Cuts "
+              f"({len(merged_windows)} Action-Fenster -> {action_segment_count} Segmente, "
+              f"{len(conversation_blocks)} Gespraechs-Bloecke).")
+
+        segment_origin = [r["origin"] for r in records]
+        segment_scores = [r["score_info"] or r["conv_info"] for r in records]
+        segment_kinds = [r["kinds"] for r in records]
+        segment_conv = [r["conv_info"] for r in records]
+        all_segments = [r["seg"] for r in records]
 
         # --- Stufe 3: Mikro-Trimming ---
         pre_trim_segments = list(all_segments)
         all_segments = apply_micro_trim_to_segments(all_segments, rms, times, cfg)
 
         combined = [
-            (s, e, origin, pre_s, pre_e, score_info)
-            for (s, e), origin, (pre_s, pre_e), score_info in zip(all_segments, segment_origin, pre_trim_segments, segment_scores)
+            (s, e, origin, pre_s, pre_e, score_info, kinds, conv_info)
+            for (s, e), origin, (pre_s, pre_e), score_info, kinds, conv_info
+            in zip(all_segments, segment_origin, pre_trim_segments, segment_scores, segment_kinds, segment_conv)
             if e > s
         ]
         combined.sort(key=lambda x: x[0])
 
-        all_segments = [(s, e) for s, e, _, _, _, _ in combined]
+        all_segments = [c[0:2] for c in combined]
 
         print(f"\nFinale Segmente ({len(all_segments)}):")
         total = 0
         clip_nr = 0
-        for s, e, origin, _, _, _ in combined:
+        for s, e, origin, *_ in combined:
             clip_nr += 1
             print(f"  #{clip_nr:03d}  {fmt_time(s)} -> {fmt_time(e)}  ({e-s:.1f}s)  [{origin}]")
             total += e - s
@@ -1253,7 +1342,7 @@ def _analyze_segments(video_path: str, cfg: Config, progress_callback=None, canc
 
         intro_metadata = []
 
-        for clip_nr, (s, e, origin, pre_s, pre_e, score_info) in enumerate(combined, start=1):
+        for clip_nr, (s, e, origin, pre_s, pre_e, score_info, kinds, conv_info) in enumerate(combined, start=1):
             seg_duration = e - s
 
             final_start = cumulative
@@ -1297,6 +1386,9 @@ def _analyze_segments(video_path: str, cfg: Config, progress_callback=None, canc
                         )
             except Exception:
                 pass
+
+            if "conversation" in kinds:
+                point_types.append("conversation")
 
             llm_worthiness_score = llm_humor_score = llm_interest_score = None
             llm_score_reason = None
@@ -1344,6 +1436,10 @@ def _analyze_segments(video_path: str, cfg: Config, progress_callback=None, canc
                     "llm_interest_score": llm_interest_score,
                     "llm_score_reason": llm_score_reason,
 
+                    # Gespraechsmodus (nur gefuellt wenn der Clip aus einem Gespraechs-Block stammt)
+                    "conversation_score": conv_info["worthiness_score"] if conv_info else None,
+                    "conversation_reason": conv_info["reason"] if conv_info else None,
+
                     "origin": origin,
                 }
             )
@@ -1357,15 +1453,27 @@ def _analyze_segments(video_path: str, cfg: Config, progress_callback=None, canc
             "timeline_rows": timeline_rows,
             "final_timeline_rows": final_timeline_rows,
             "log_text": log_buffer.getvalue(),
+            "conversation_rows": conversation_rows,
         }
     finally:
         if not gui_already_capturing:
             sys.stdout = original_stdout
 
 
+def _write_conversation_log(output_path: str, conversation_rows: list) -> None:
+    """Schreibt _gespraeche.txt (Themen-Titel + Interessantheits-Score je Gespraechs-Block)."""
+    if not conversation_rows:
+        return
+    path = output_path.rsplit(".", 1)[0] + "_gespraeche.txt"
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(format_conversation_log(conversation_rows))
+    print(f"[Log] Gespraechs-Log gespeichert: {path}")
+
+
 def _write_report_files(output_path: str, log_text: str, timeline_rows: list, final_timeline_rows: list,
-                         intro_metadata: list) -> None:
-    """Schreibt _log.txt / _timeline.txt / _final_timeline.txt / _metadata.json neben output_path."""
+                         intro_metadata: list, conversation_rows: list | None = None) -> None:
+    """Schreibt _log.txt / _timeline.txt / _final_timeline.txt / _metadata.json (+ _gespraeche.txt
+    im Gespraechsmodus) neben output_path."""
     log_path = output_path.rsplit(".", 1)[0] + "_log.txt"
     with open(log_path, "w", encoding="utf-8") as f:
         f.write(log_text)
@@ -1403,6 +1511,8 @@ def _write_report_files(output_path: str, log_text: str, timeline_rows: list, fi
         json.dump(intro_metadata, f, indent=2, ensure_ascii=False)
     print(f"[Log] Intro-Metadaten gespeichert: {json_path}")
 
+    _write_conversation_log(output_path, conversation_rows)
+
 
 def process_video(video_path: str, output_path: str, cfg: Config, progress_callback=None, cancel_event=None,
                    game_name: str | None = None, game_context: dict | None = None) -> dict:
@@ -1428,12 +1538,14 @@ def process_video(video_path: str, output_path: str, cfg: Config, progress_callb
     }
 
     if not analysis["all_segments"]:
+        _write_conversation_log(output_path, analysis["conversation_rows"])
         return result
 
     cut_and_concat(video_path, analysis["all_segments"], output_path, cfg, progress_callback, cancel_event)
 
     _write_report_files(output_path, analysis["log_text"], analysis["timeline_rows"],
-                         analysis["final_timeline_rows"], analysis["intro_metadata"])
+                         analysis["final_timeline_rows"], analysis["intro_metadata"],
+                         analysis["conversation_rows"])
 
     return result
 
@@ -1470,6 +1582,7 @@ def export_fcpxml_timeline(
     }
 
     if not source["clips"]:
+        _write_conversation_log(output_path, analysis["conversation_rows"])
         return result
 
     clips = source["clips"]
@@ -1495,7 +1608,8 @@ def export_fcpxml_timeline(
           f"{len(top_indices)} Top-Marker)")
 
     _write_report_files(output_path, analysis["log_text"], analysis["timeline_rows"],
-                         analysis["final_timeline_rows"], analysis["intro_metadata"])
+                         analysis["final_timeline_rows"], analysis["intro_metadata"],
+                         analysis["conversation_rows"])
 
     result["clip_count"] = len(clips)
     result["top_clip_indices"] = sorted(top_indices)
@@ -1602,8 +1716,13 @@ def write_combined_fcpxml_timeline(sources: list[dict], output_path: str) -> dic
           f"{top_count} Top-Marker)")
 
     merged = merge_reports(used)
+    conversation_rows = [
+        {**row, "source_video": Path(s["video_path"]).name, "source_order": order}
+        for order, s in enumerate(sources)
+        for row in s["analysis"].get("conversation_rows", [])
+    ]
     _write_report_files(output_path, merged["log_text"], merged["timeline_rows"],
-                         merged["final_timeline_rows"], merged["intro_metadata"])
+                         merged["final_timeline_rows"], merged["intro_metadata"], conversation_rows)
 
     result["clip_count"] = clip_count
     result["top_marker_count"] = top_count

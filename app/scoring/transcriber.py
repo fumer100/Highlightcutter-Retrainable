@@ -8,10 +8,14 @@ YOLO-/Audio-Peak-Signalen.
 """
 
 from dataclasses import dataclass
+import hashlib
+import json
+from pathlib import Path
 
 import torch
 
 _MODEL_CACHE: dict = {}
+_TRANSCRIPT_CACHE_DIR = Path(__file__).resolve().parent.parent.parent / "cache" / "transcripts"
 
 
 @dataclass
@@ -19,6 +23,21 @@ class TranscriptSegment:
     start: float
     end: float
     text: str
+
+
+def _cache_path(video_path: str, model_size: str, language: str | None) -> Path:
+    video_file = Path(video_path).resolve()
+    stat = video_file.stat()
+    raw = "|".join([str(video_file), str(stat.st_size), str(stat.st_mtime), model_size, language or "auto"])
+    return _TRANSCRIPT_CACHE_DIR / f"{hashlib.sha1(raw.encode('utf-8')).hexdigest()}.json"
+
+
+def _load_cached(path: Path) -> list[TranscriptSegment] | None:
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            return [TranscriptSegment(float(s), float(e), str(t)) for s, e, t in json.load(f)]
+    except Exception:
+        return None
 
 
 def _get_model(model_size: str):
@@ -39,7 +58,16 @@ def transcribe_audio(
     progress_callback=None,
     cancel_event=None,
 ) -> list[TranscriptSegment]:
-    """Transkribiert die Audiospur von video_path. Dekodiert die Audiospur selbst (ffmpeg/av)."""
+    """Transkribiert die Audiospur von video_path. Dekodiert die Audiospur selbst (ffmpeg/av).
+    Das Ergebnis wird pro Video+Modell+Sprache gecacht (erneute Laeufe/FCPXML-Exporte sparen die Transkription)."""
+    cache_file = _cache_path(video_path, model_size, language)
+    cached = _load_cached(cache_file) if cache_file.exists() else None
+    if cached is not None:
+        print(f"[STT] Transkript aus Cache geladen ({len(cached)} Segmente).")
+        if progress_callback is not None:
+            progress_callback("Transkription", 100.0)
+        return cached
+
     model = _get_model(model_size)
 
     print("[STT] Transkribiere Audiospur ...")
@@ -65,6 +93,12 @@ def transcribe_audio(
             progress_callback("Transkription", min(100.0, seg.end / total_duration * 100))
 
     print(f"[STT] {len(segments)} Transkript-Segmente erkannt.")
+    try:
+        _TRANSCRIPT_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+        with open(cache_file, "w", encoding="utf-8") as f:
+            json.dump([[s.start, s.end, s.text] for s in segments], f, ensure_ascii=False)
+    except OSError as e:
+        print(f"[STT] Cache konnte nicht gespeichert werden: {e}")
     if progress_callback is not None:
         progress_callback("Transkription", 100.0)
     return segments

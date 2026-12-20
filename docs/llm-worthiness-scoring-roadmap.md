@@ -1,12 +1,23 @@
-# Roadmap: LLM-basierter "Wertigkeitsscore" statt Audio-Lautstärke-Heuristik
+# Roadmap: LLM-Wertigkeitsscore & Gesprächsinhaltsanalyse (Conversation Mode)
 
-Ziel: Die aktuelle Audio-Lautstärke-basierte Entscheidung ("ist dieser Moment
-laut genug / groß genug, um ins Highlight zu kommen?") durch eine LLM-gestützte
-Bewertung ersetzen, die YOLO-Events (Hitmarker, Kills, spielspezifische Trigger),
-Cluster-Eigenschaften und optional Audio als **Kontext** nutzt, um einen
-**Wertigkeitsscore** (z.B. 0–100) pro Kandidaten-Clip zu vergeben. Ein
-konfigurierbarer **Mindest-Wertigkeitsscore** entscheidet, ob der Clip ins
-finale Video übernommen wird.
+Ziel (Teil A, **bereits umgesetzt**): Die aktuelle Audio-Lautstärke-basierte
+Entscheidung ("ist dieser Moment laut genug / groß genug, um ins Highlight zu
+kommen?") durch eine LLM-gestützte Bewertung ergänzen, die YOLO-Events
+(Hitmarker, Kills, spielspezifische Trigger), Cluster-Eigenschaften, Audio und
+optional ein Transkript als **Kontext** nutzt, um einen **Wertigkeitsscore**
+(0–100) pro Kandidaten-Clip zu vergeben. Ein konfigurierbarer
+**Mindest-Wertigkeitsscore** entscheidet, ob der Clip ins finale Video
+übernommen wird.
+
+> **Status:** Teil A (`scoring_mode = "legacy" | "llm"`, lokales LLM via
+> Ollama, Speech-to-Text via faster-whisper) ist implementiert, siehe
+> `app/scoring/worthiness_scorer.py`, `app/scoring/transcriber.py` und
+> `highlight_cutter_pointbased.py` (Phase E). Teil B (siehe unten,
+> **"Gesprächsmodus"**) ist eine Erweiterung davon und noch nicht
+> implementiert - sie entstand aus der berechtigten Kritik, dass Teil A die
+> Clip-**Zeitgrenzen** weiterhin nur aus Lautstärke/YOLO ableitet und ein
+> durchgehend gutes, aber leises Gespräch dadurch zerschnitten oder verpasst
+> werden kann.
 
 Dieses Dokument ist die Entscheidungs- und Umsetzungsgrundlage, nicht der Code
 selbst. Es zeigt: was heute schon da ist, wo der neue Schritt technisch andockt,
@@ -106,6 +117,12 @@ Relevanz/Wertigkeit = LLM (neu).
 **Empfehlung:** Mit Cloud-API starten (schnell validierbar, kein VRAM-Konflikt
 mit YOLO/Training auf deiner GPU), und **Hybrid als Zielbild** für den
 Dauerbetrieb vormerken (siehe Abschnitt 7).
+
+> ✅ **Entschieden & umgesetzt:** Standard ist inzwischen komplett **lokal
+> über Ollama** (`llm_provider = "ollama"`, kein API-Key, keine Daten
+> verlassen den Rechner), Cloud (`"openai"`) bleibt optional. Fail-open:
+> wenn Ollama nicht erreichbar ist, werden Fenster sicherheitshalber
+> behalten statt verworfen (siehe `worthiness_scorer.py`).
 
 **Zu entscheiden:** Welcher Anbieter/Modell? Budget pro Monat? Ist Cloud
 grundsätzlich ok (Datenschutz: es werden nur Metadaten/Zahlen geschickt, keine
@@ -276,16 +293,19 @@ zielgerichtet ist:
 
 ## 5. Phasenplan (Meilensteine)
 
-| Phase | Inhalt | Ergebnis |
-|---|---|---|
-| **M0** | Entscheidungen aus Abschnitt 3 treffen (Anbieter, Skala, Schwelle, Payload-Schema, Spiel-Glossar-Texte schreiben) | Klarer Rahmen, keine Code-Aenderung noetig |
-| **M1** | `WorthinessScorer`-Modul bauen (Payload-Bau + LLM-Client + JSON-Schema-Validierung + Retry/Fallback) | Isoliert testbar, noch nicht in die Pipeline eingehaengt |
-| **M2** | In `process_video` einhaengen, `Config`-Felder + Web-UI-Settings ergaenzen | Scoring laeuft, filtert Fenster, aber noch ohne Review-Integration |
-| **M3** | Score + Begruendung in Timeline/Metadata-Dateien ausgeben | Nachvollziehbarkeit/Transparenz gegeben |
-| **M4** | Shadow-Mode: Scoring **parallel** zur alten Heuristik laufen lassen, beide Ergebnisse loggen/vergleichen, OHNE dass Shadow-Ergebnis den Schnitt beeinflusst | Belastbare Datenbasis, um Schwellenwert realistisch zu kalibrieren, bevor "scharf" geschaltet wird |
-| **M5** | Umschalten: Scoring bestimmt tatsaechlich, was reinkommt (alte Heuristik nur noch als Fallback bei Fehlern) | Produktiv nutzbar |
-| **M6** | Review-Tool: Score anzeigen + manuell korrigierbar machen, Korrekturen persistieren | Datengrundlage fuer M7 |
-| **M7** (optional, langfristig) | Lokalen Scorer aus gesammelten Korrekturen trainieren, LLM nur noch als Fallback/Cold-Start fuer neue Spiele | Kein laufender API-Zwang mehr im Alltag |
+| Phase | Inhalt | Ergebnis | Status |
+|---|---|---|---|
+| **M0** | Entscheidungen aus Abschnitt 3 treffen (Anbieter, Skala, Schwelle, Payload-Schema, Spiel-Glossar-Texte schreiben) | Klarer Rahmen, keine Code-Aenderung noetig | ✅ erledigt |
+| **M1** | `WorthinessScorer`-Modul bauen (Payload-Bau + LLM-Client + JSON-Schema-Validierung + Retry/Fallback) | Isoliert testbar, noch nicht in die Pipeline eingehaengt | ✅ erledigt |
+| **M2** | In `process_video` einhaengen, `Config`-Felder + Web-UI-Settings ergaenzen | Scoring laeuft, filtert Fenster, aber noch ohne Review-Integration | ✅ erledigt |
+| **M3** | Score + Begruendung in Timeline/Metadata-Dateien ausgeben | Nachvollziehbarkeit/Transparenz gegeben | ✅ erledigt |
+| **M4** | Shadow-Mode: Scoring **parallel** zur alten Heuristik laufen lassen, beide Ergebnisse loggen/vergleichen, OHNE dass Shadow-Ergebnis den Schnitt beeinflusst | Belastbare Datenbasis, um Schwellenwert realistisch zu kalibrieren, bevor "scharf" geschaltet wird | offen |
+| **M5** | Umschalten: Scoring bestimmt tatsaechlich, was reinkommt (alte Heuristik nur noch als Fallback bei Fehlern) | Produktiv nutzbar | ✅ erledigt (`scoring_mode="llm"`) |
+| **M6** | Review-Tool: Score anzeigen + manuell korrigierbar machen, Korrekturen persistieren | Datengrundlage fuer M7 | offen |
+| **M7** (optional, langfristig) | Lokalen Scorer aus gesammelten Korrekturen trainieren, LLM nur noch als Fallback/Cold-Start fuer neue Spiele | Kein laufender API-Zwang mehr im Alltag | offen |
+
+**Siehe auch Teil B (Abschnitt 9ff.) fuer die neue, von dir gewuenschte
+Gespraechsinhaltsanalyse** - sie ist eine Erweiterung von M5, kein Ersatz.
 
 ---
 
@@ -307,8 +327,12 @@ zielgerichtet ist:
 - **Bonus-Buffer durch hohen Score** (analog zur heutigen Lautstaerke-Logik):
   sehr hoch bewertete Cluster bekommen mehr Post-Buffer. Erst sinnvoll, wenn
   Score zuverlaessig kalibriert ist (nach M4/M5).
-- **Multimodaler Kontext**: Whisper-Transkript von Sprachchat/Kommentar als
-  zusaetzliches Signal ("das klang nach einer Reaktion/Ueberraschung").
+- ~~**Multimodaler Kontext**: Whisper-Transkript von Sprachchat/Kommentar als
+  zusaetzliches Signal~~ → **umgesetzt** (Transkript-Ausschnitt ist Teil der
+  Scoring-Payload), aber nur als Zusatzkontext fuer bereits fertige
+  Lautstaerke/YOLO-Fenster. Die weitergehende Idee - Transkript/Gespraech als
+  **primaere Quelle fuer die Clip-Grenzen selbst** - ist jetzt eigenstaendig in
+  **Teil B (Abschnitt 9ff., "Gespraechsmodus")** ausgearbeitet.
 - **Scoreboard-/HUD-OCR**: zusaetzliche Spielzustands-Infos (z.B. Rundenstand,
   verbleibende Zeit) als Kontextsignal - kann "clutch"-Momente erkennbar machen.
 - **Percentile-/relative Schwelle** pro Video statt absoluter Schwelle.
@@ -331,3 +355,313 @@ zielgerichtet ist:
 
 Sobald diese Punkte geklaert sind, kann M1 (das eigentliche Scoring-Modul)
 direkt losgehen.
+
+> Diese Fragen (1-3, 5) sind durch die Implementierung inzwischen beantwortet
+> (lokales Ollama-LLM, 0-100/absolut, nur Filter in v1, `llm_context` in
+> `games.json`). Offen bleiben 4 (Shadow-Mode M4) und 6 (lokaler Scorer M7).
+
+---
+
+# Teil B: Gespraechsmodus (Conversation Mode) - Erweiterung
+
+> **Ausgangspunkt (deine Kritik):** Teil A bewertet nur, OB ein bereits aus
+> Lautstaerke/YOLO gebautes Fenster drinbleibt - es aendert NIE, WO das
+> Fenster anfaengt/aufhoert. Bei einem spielerisch ruhigen, aber inhaltlich
+> interessanten Gespraech (Diskussion, Story, Witz ohne Lautstaerke-Ausschlag)
+> gibt es evtl. gar kein Fenster, das bewertet werden koennte - oder ein
+> bestehendes Fenster endet mitten im Gespraech, weil die Cluster-Logik nichts
+> von Gespraechsinhalt weiss. Du willst stattdessen: **die Gespraechsstruktur
+> selbst** entscheiden lassen, ob ein Themenblock interessant ist, und dann
+> den **ganzen zusammenhaengenden Abschnitt** behalten statt eines kurzen
+> Lautstaerke-Fensters - mit dem Ziel eines "perfekt vorgeschnittenen Videos"
+> mit hoher Zuschauer-Retention.
+
+## 9. Entscheidung: zuschaltbarer, zusaetzlicher Modus (kein Ersatz)
+
+Laut deiner Vorgabe:
+- **Kein Ersatz** fuer Teil A/die bestehende YOLO-Logik, sondern ein
+  **zuschaltbarer Modus** (Checkbox in der Web-UI), z.B. `enable_conversation_mode`.
+- **Nicht nur** Gespraechsanalyse: YOLO-Events muessen weiterhin greifen, auch
+  wenn gerade "leise" gesprochen wird (z.B. ein Kill waehrend eines ruhigen
+  Gespraechs darf nicht verloren gehen).
+- **Nicht** fuer den Mehrpersonen-/Coop-Multicam-Cutter - ausschliesslich fuer
+  die Solo-Pipeline in `highlight_cutter_pointbased.py`.
+
+Daraus folgt eine **additive Architektur**: Die bestehenden Phasen A-D
+(YOLO-/Audio-Punkte -> Cluster -> Fenster -> Merge) bleiben **unveraendert**
+und liefern weiterhin "Action-Fenster". Parallel dazu erzeugt eine neue,
+eigenstaendige Pipeline-Stufe "Gespraechs-Fenster" aus dem Transkript. Beide
+Fenster-Listen werden vor Stufe 2 (interne Luecken) zusammengefuehrt:
+
+```
+Phase A-D (unveraendert)                    NEU, parallel:
+YOLO-/Audio-Punkte -> Cluster               Transkript (faster-whisper,
+  -> Fenster -> Merge                       bereits vorhanden ueber
+  => "Action-Fenster"                       enable_speech_to_text)
+                                                |
+                                                v
+                                       Phase G1: Pausen-Kandidaten
+                                       (Luecken zwischen Transkript-
+                                        Segmenten >= conversation_pause_sec)
+                                                |
+                                                v
+                                       Phase G2: Fortsetzungs-Entscheidung
+                                       je Pausen-Kandidat (LLM, batched):
+                                       CONTINUE (gleiches/verwandtes Thema,
+                                       Segment waechst weiter) vs. CUT
+                                       (Thema zuende, naechstes beginnt neu)
+                                                |
+                                                v
+                                       Phase G3: Interessant-Klassifikation
+                                       je fertigem Gespraechs-Segment (LLM):
+                                       Humor/Lachen, Streit/Diskussion/Drama,
+                                       interessanter Fakt/Geschichte,
+                                       stimmlicher Emotions-/Lautstaerke-
+                                       Ausschlag; Fuellstoff-Segmente raus
+                                                |
+                                                v
+                                       => "Gespraechs-Fenster"
+                                          (nur als interessant eingestufte
+                                           Segmente, Flag point_types=
+                                           ["conversation"])
+
+                    Action-Fenster + Gespraechs-Fenster
+                              |
+                              v
+                 bestehende Phase D (merge_windows) - unveraendert,
+                 fasst ueberlappende/benachbarte Fenster zusammen
+                              |
+                              v
+                 Stufe 2 (interne Luecken) / Stufe 3 (Mikro-Trim)
+                 - mit Sonderregel fuer `origin=conversation` (siehe 11.4)
+```
+
+## 10. Warum das NICHT gegen das Timing-Prinzip aus Teil A verstoesst
+
+Teil A (Abschnitt 2) begruendet bewusst, dass das LLM **keine** Zeitstempel
+erfinden soll, weil es dabei unzuverlaessig ist. Der Gespraechsmodus haelt
+sich daran, auch wenn er LLM-gesteuerte Grenzen einfuehrt:
+
+- Alle moeglichen Schnittpunkte (Pausen-Kandidaten) kommen **deterministisch**
+  aus den Timestamps, die faster-whisper sowieso liefert (Luecke zwischen
+  `segment[i].end` und `segment[i+1].start`). Das LLM bekommt diese Zeiten nur
+  als Kontext, es **erfindet keine neuen**.
+- Das LLM trifft an jedem Kandidaten nur eine **Klassifikationsentscheidung**
+  (CONTINUE/CUT, bzw. interessant/Fuellstoff) - keine Zahl, die es erfinden
+  koennte, sondern eine Auswahl zwischen vorgegebenen, bereits vorhandenen
+  Zeitpunkten.
+- Es wird **nie innerhalb** eines Whisper-Segments geschnitten, nur
+  **zwischen** Segmenten - ein Gedanke/Satz wird also nie mitten drin
+  abgeschnitten.
+
+## 11. Risiken/Widersprueche in deinem Ansatz + Vorschlaege
+
+Du hast explizit nach Problemen gefragt - hier sind die, die mir auffallen,
+inklusive Loesungsvorschlag. Keiner davon macht die Grundidee kaputt, sie
+praezisieren nur die Umsetzung.
+
+### 11.1 Feste Pausenlaenge ist kein zuverlaessiges Schnittkriterium
+
+**Problem:** Eine starre Pausenschwelle (z.B. "2s Stille = Thema zuende")
+trifft sowohl "Thema wirklich zuende" als auch "bewusste Pause vor der
+Pointe" oder "kurzes Nachdenken mitten im Satz" - akustisch nicht
+unterscheidbar.
+
+**Loesung:** Pausenlaenge nur zur **Kandidaten-Generierung** nutzen (billig,
+deterministisch, filtert nur die Mini-Atempausen raus). Die eigentliche
+CONTINUE/CUT-Entscheidung immer per LLM mit Text davor **und** danach treffen
+- nie allein anhand der Pausendauer. Das deckt sich mit deiner eigenen
+Formulierung ("nur wenn es wirklich mit dem Thema weitergeht") - ich mache es
+hier nur explizit zur Architekturregel, damit es im Code nicht versehentlich
+doch zur reinen Zeit-Schwelle verkommt.
+
+### 11.2 Kandidaten-Flut bei langen Aufnahmen (Kosten/Latenz)
+
+**Problem:** Ein mehrstuendiger Stream kann hunderte Pausen-Kandidaten haben -
+zu viele fuer sinnvolle LLM-Batches, und Themenkontinuitaet ueber
+Chunk-Grenzen hinweg geht leicht verloren.
+
+**Loesung:** Batching analog zum bereits etablierten `llm_batch_size`-Muster
+in `worthiness_scorer.py`, aber mit **ueberlappendem Kontext** (die letzten
+1-2 Saetze des vorherigen Chunks werden im naechsten Chunk mitgeschickt),
+damit ein Thema, das ueber eine Chunk-Grenze hinweg weiterlaeuft, nicht
+faelschlich als "zuende" gilt.
+
+### 11.3 "Interessant" vs. "nur Fuellwoerter" ist genau die schwierige Frage
+
+Das ist dein eigener offener Punkt - hier mein Vorschlag, ein zweistufiges
+Vorgehen:
+
+1. **Schnelle, deterministische Vorfilterung** mit einer kleinen
+   Fuellwort-/Partikel-Liste (“ähm”, “halt”, “ne”, “ja genau”, “sozusagen”,
+   “mhm”, “okay”), aber **nur um reine Bestaetigungs-Mini-Segmente zu
+   markieren** - NICHT um sie automatisch zu loeschen. Sie bleiben als
+   Kontext fuer die LLM-Anfrage erhalten, damit der Gespraechsfluss nicht
+   zerrissen wird (ein Fuellwort kann Teil eines witzigen Satzes sein, z.B.
+   “ja ne, is klar” direkt vor einem Lacher).
+2. **Finale Entscheidung immer per LLM**, mit den von dir gewaehlten
+   Kriterien (Humor/Lachen, Streit/Diskussion/Drama, interessanter
+   Fakt/Geschichte, stimmlicher Emotions-/Lautstaerke-Ausschlag) UND einer
+   "ist das ueberwiegend Fuellstoff ohne eigenen Inhalt"-Einschaetzung. Reine
+   Wortlisten koennen diese Unterscheidung nicht zuverlaessig treffen, ein
+   LLM mit Kontext schon eher.
+
+### 11.4 Stufe 2 (interne Luecken-Entfernung) widerspricht dem Gespraechsmodus
+
+**Problem:** `remove_internal_gaps` (Stufe 2) ist fuer Action-Clips gebaut und
+entfernt Stille aggressiv. Bei einem Gespraechs-Fenster, das gerade bewusst
+ueber eine Pause hinweg als "ein zusammenhaengendes Thema" erkannt wurde,
+wuerde Stufe 2 genau diese Pause wieder rausschneiden - das wirkt dann wie ein
+harter Jump-Cut mitten im Gespraech und widerspricht dem Ziel "perfekt
+vorgeschnitten".
+
+**Loesung:** Gespraechs-Fenster bekommen ein eigenes Flag (analog zu
+`point_types` heute schon "yolo"/"audio" unterscheidet, hier zusaetzlich
+`"conversation"`), und Stufe 2/3 wenden fuer diesen Ursprung einen deutlich
+lockereren Schwellenwert an oder lassen diese Fenster ganz unangetastet -
+ihre Grenzen kommen ja bereits aus einer bewussten Gespraechsanalyse, nicht
+aus roher Lautstaerke.
+
+### 11.5 Retention vs. Vollstaendigkeit ist ein echter Zielkonflikt
+
+**Problem:** Maximale Retention will keine toten Strecken, aber ein
+abgeschnittener Gedanke wirkt unprofessionell und widerspricht "perfekt
+vorgeschnitten".
+
+**Empfehlung:** Im Zweifel lieber einen Fuellsatz zu viel behalten (wenn er
+noetig ist, damit der naechste interessante Satz noch Sinn ergibt), als einen
+Gedanken mitten im Satz zu kappen. Harte Regel: nie innerhalb eines
+Whisper-Segments schneiden (siehe 10) - das ist bereits durch die
+Kandidaten-Konstruktion sichergestellt, nicht nur eine Empfehlung.
+
+### 11.6 Kurze Lacher/Witze tauchen im Transkript evtl. gar nicht auf
+
+**Problem:** faster-whisper transkribiert gesprochene Worte, aber reines
+Lachen ohne Worte wird oft gar nicht oder nur unzuverlaessig erfasst. Ein
+kurzer, lauter Lacher ohne Text drumherum koennte im Transkript unsichtbar
+sein und durchs Raster fallen, obwohl er im Audio eindeutig ist.
+
+**Loesung (v1, pragmatisch):** Lautstaerke-Kennzahlen (RMS) **im und direkt
+nach** einem Gespraechs-Segment als zusaetzliches Signal in Phase G3
+mitgeben - genau das meintest du ja mit deinem Kriterium "Lautstaerke-/
+Emotions-Ausschlag in der Stimme", analog zu `loud_ratio_in_window`, das
+heute schon fuer die Teil-A-Payload berechnet wird. Ein Lautstaerke-Spike
+ohne viel Text wird so trotzdem als "interessant" erkannt, auch wenn das
+Transkript dafuer leer/duenn ist. Eine dedizierte
+Lachen-Erkennung (Audio-Klassifikator statt RMS-Proxy) waere eine spaetere
+Verbesserung, kein v1-Scope.
+
+### 11.7 Keine Mehrpersonen-Unterstuetzung (bewusst, laut deiner Antwort)
+
+Zur Abgrenzung dokumentiert: Dieser Gespraechsmodus ist fuer **einen**
+Sprecher/Kommentator in der Solo-Pipeline gedacht, nicht fuer den
+Coop-Multicam-Cutter (`coop-multicam-cutter-roadmap.md`). Sollten spaeter
+doch Mehrpersonen-Gespraeche relevant werden, braucht es zusaetzlich
+Sprecher-Diarisierung (z.B. `pyannote`) - bewusst nicht Teil dieser Roadmap.
+
+## 12. Kriterien fuer "interessantes Gespraech" (Phase G3)
+
+Deine Auswahl, als Scoring-Dimensionen (analog zu `humor_score`/
+`interest_score` in Teil A):
+
+- **Humor/Lachen** - witzige Kommentare, Lachen (auch via RMS-Proxy, siehe 11.6)
+- **Streit/Diskussion/Drama** - Meinungsverschiedenheit, hitzige Debatte
+- **Interessanter Fakt/Geschichte erzaehlt** - Anekdote, ueberraschende Info
+- **Lautstaerke-/Emotions-Ausschlag in der Stimme** - ploetzliche Erregung,
+  Aufregung, Schreien, etc.
+
+Bewusst **nicht** mit aufgenommen (laut deiner Auswahl): "Ueberraschung/
+Reaktion auf Spielereignis" - das deckt bereits Teil A/YOLO ab, hier ginge es
+sonst um doppelte Zustaendigkeit.
+
+## 13. Config- & Web-UI-Aenderungen
+
+Neue Felder (Vorschlag), analog zur bestehenden Settings-Tabelle in
+`app/webui/server.py`:
+
+| Feld | Typ | Beschreibung |
+|---|---|---|
+| `enable_conversation_mode` | bool | Checkbox "Gespraechsmodus (Beta)" - nur sinnvoll/aktivierbar mit `enable_speech_to_text=true` |
+| `conversation_pause_sec` | float | Mindestpause zwischen Transkript-Segmenten, um als Schnitt-**Kandidat** zu zaehlen (Startwert z.B. 1.0-1.5s) |
+| `conversation_interest_threshold` | float (0-100) | Mindest-Score aus Phase G3, ab dem ein Gespraechs-Segment behalten wird |
+| `conversation_context_sentences` | int | Wie viele Saetze vor/nach als Kontext in die G1/G3-LLM-Anfrage gehen (Startwert z.B. 2) |
+
+Wiederverwendet: `llm_provider`, `llm_model`, `ollama_base_url`,
+`llm_batch_size`, `whisper_model_size`, `whisper_language`,
+`enable_speech_to_text` (wird bei aktivem Gespraechsmodus effektiv Pflicht -
+Validierung ergaenzen).
+
+## 14. Technischer Fahrplan (Codeanker)
+
+1. **Neues Modul `app/scoring/conversation_segmenter.py`**
+   - `find_pause_candidates(transcript_segments, min_pause_sec)` - rein
+     deterministisch aus den Whisper-Timestamps.
+   - `classify_continuations(transcript_segments, candidates, cfg)` -
+     LLM-Aufruf, batched analog zu `worthiness_scorer.score_windows`
+     (gleiches JSON-Vertrags-/Fallback-Muster, fail-open).
+   - `build_conversation_segments(...)` - rein deterministisches Mergen
+     anhand der CONTINUE/CUT-Ergebnisse.
+   - `score_conversation_segments(...)` - Phase G3, liefert `score`,
+     `humor_score`, `interest_score`/-aequivalente plus `reason` pro Segment.
+2. **`highlight_cutter_pointbased.py`**
+   - Neue Stufe zwischen Phase D und der bestehenden Phase E: Gespraechs-
+     Fenster erzeugen, mit `point_types=["conversation"]` markieren, dann
+     zusammen mit den Action-Fenstern durch das bestehende `merge_windows()`
+     schicken.
+   - `Config` um die Felder aus Abschnitt 13 erweitern.
+   - `remove_internal_gaps`/Mikro-Trim pruefen das Flag, um
+     `conversation`-Fenster von aggressiver Stille-Entfernung auszunehmen
+     (siehe 11.4).
+3. **`app/webui/server.py` + `frontend/`**
+   - Checkbox + die 3 neuen Felder in der Settings-Liste ergaenzen.
+4. **`_final_timeline.txt` / `_metadata.json`**
+   - `conversation_score`/`reason` pro Clip ausgeben, gleiches
+     Transparenz-Prinzip wie `llm_worthiness_score` heute.
+
+## 15. Phasenplan Teil B
+
+| Phase | Inhalt | Ergebnis |
+|---|---|---|
+| **C0** | Entscheidungen Abschnitt 13 final festzurren (Startwerte grob schaetzen, spaeter per C5 kalibrieren) | Rahmen steht |
+| **C1** | `conversation_segmenter.py`: Pausen-Kandidaten + Fortsetzungs-Entscheidung (G1), isoliert getestet auf echten Transkripten, nur Logging, kein Schnitt | Du kannst pruefen, ob Segmentgrenzen "richtig" wirken |
+| **C2** | Interessant-/Fuellstoff-Klassifikation (G3) dazu | Score pro Segment sichtbar |
+| **C3** | Einhaengen in `process_video` (additiv zu Action-Fenstern), Checkbox + Felder in Web-UI | Gespraechsmodus end-to-end nutzbar |
+| **C4** | Sonderbehandlung Stufe 2/3 fuer `conversation`-Fenster (11.4) | Kein Zerhacken natuerlicher Gespraechspausen mehr |
+| **C5** | Ein paar echte Videos mit/ohne Gespraechsmodus vergleichen, `conversation_pause_sec`/`conversation_interest_threshold` nachjustieren | Kalibrierte Defaults |
+
+## 16. Offene Fragen fuer Teil B
+
+1. Startwert `conversation_pause_sec`: 1.0-1.5s als erster Versuch ok, oder
+   hast du aus deinen Aufnahmen ein Gefuehl fuer typische
+   "Themenwechsel-Pausen"?
+2. `conversation_interest_threshold`: eher grosszuegig starten (mehr behalten,
+   dann manuell kuerzen) oder streng (Risiko: leise, aber interessante
+   Gespraeche fallen raus)?
+3. Soll der Gespraechsmodus nur mit `scoring_mode="llm"` kombinierbar sein
+   (inhaltlich naheliegend, da beides ein LLM+Transkript braucht), oder auch
+   mit `scoring_mode="legacy"` (Action-Fenster rein nach Lautstaerke,
+   Gespraechs-Fenster zusaetzlich per LLM)?
+4. Soll im Export sichtbar sein, WARUM ein Clip drin ist (Action vs.
+   Gespraech), z.B. als eigene Kategorie in `_final_timeline.txt` - vermutlich
+   ja, analog zu `llm_score_reason` heute?
+
+Sobald diese Punkte geklaert sind, kann C1 direkt losgehen.
+
+## 17. Umsetzungsstand Teil B (v1, Checkbox "Gespraechsmodus (Beta)")
+
+Umgesetzt in `app/scoring/conversation_segmenter.py` + `_analyze_segments`:
+
+- **Bloecke:** lange Sprechpause (`conversation_topic_gap_sec`) = neuer Block, zu lange Bloecke
+  werden an der groessten Pause geteilt. Die CONTINUE/CUT-Entscheidung (G2) per LLM ist
+  bewusst noch NICHT drin - das LLM bewertet nur, ob ein Block interessant ist (G3).
+- **Abweichung von 11.4:** Gespraechs-Bloecke werden NICHT unangetastet gelassen, sondern per
+  Jump-Cut auf die gesprochenen Stellen gestrafft (`conversation_cut_gap_sec`,
+  `conversation_pad_sec`). Pausen mit YOLO-Event oder lautem Moment (Lachen ohne Text,
+  `conversation_loud_gap_*`) bleiben erhalten.
+- **Zusammenspiel mit Action:** Action-Fenster (Pre-/Post-Buffer wie bisher) und Gespraechs-
+  Segmente werden auf einer Zeitachse vereinigt (`merge_segment_records`); direkt angrenzendes
+  Reden verschmilzt mit dem Gunfight, Jump-Cuts innerhalb des Gespraechs bleiben bestehen.
+- **Fail-Closed:** Ist das LLM nicht erreichbar, werden Gespraechs-Bloecke verworfen (statt alles
+  Gesprochene zu behalten). Action-Fenster verhalten sich unveraendert (Fail-Open).
+- Funktioniert auch mit `scoring_mode="legacy"`; das Transkript wird pro Video gecacht (`cache/transcripts`).
+- Export: `point_types` enthaelt `conversation`, `_metadata.json` hat `conversation_score`/`conversation_reason`.
