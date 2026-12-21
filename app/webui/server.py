@@ -318,7 +318,8 @@ class Core:
         self._dataset_managers = {}
         self._pipeline_controllers = {}
         self._review_images: list[Path] = []
-        self.event_queue: "queue.Queue[dict]" = queue.Queue()
+        self._subscribers: list = []  # eine Queue je offener Browser-Verbindung (SSE)
+        self._subscribers_lock = threading.Lock()
         self.cancel_event = None
         self.last_test_output = None
         self._conv_review = None  # {"event": Event, "items": dict, "result": dict | None} solange der Auswahl-Dialog offen ist
@@ -328,7 +329,23 @@ class Core:
     # ------------------------------------------------------------
 
     def _push(self, event: str, data=None):
-        self.event_queue.put({"event": event, "data": data})
+        item = {"event": event, "data": data}
+        with self._subscribers_lock:
+            for q in self._subscribers:
+                q.put(item)
+
+    def subscribe(self) -> "queue.Queue":
+        """Eigene Event-Queue fuer eine Browser-Verbindung. Jede Verbindung bekommt ALLE Events; mit einer
+        gemeinsamen Queue wuerde eine abgerissene Alt-Verbindung einzelne Events (z.B. "fertig") wegschnappen."""
+        q: "queue.Queue[dict]" = queue.Queue()
+        with self._subscribers_lock:
+            self._subscribers.append(q)
+        return q
+
+    def unsubscribe(self, q) -> None:
+        with self._subscribers_lock:
+            if q in self._subscribers:
+                self._subscribers.remove(q)
 
     def _conversation_review_for(self, cancel_event):
         """Callback fuer den Gespraechsmodus: schickt Themen/Saetze an die Oberflaeche und blockiert
@@ -446,6 +463,7 @@ class Core:
             "settingsCustomized": bool(self.current_game and get_game_settings(self.current_game)),
             "settingsSchema": self._settings_schema(),
             "conversationReview": self._conv_review["items"] if self._conv_review else None,
+            "busy": self.cancel_event is not None,
         }
 
     def _settings_schema(self):
@@ -2070,11 +2088,22 @@ def api_cancel():
 @app.route("/api/events")
 def api_events():
     def gen():
-        while True:
-            item = core.event_queue.get()
-            yield f"data: {json.dumps(item)}\n\n"
+        q = core.subscribe()
+        try:
+            yield "retry: 2000\n\n"
+            while True:
+                try:
+                    item = q.get(timeout=15)
+                except queue.Empty:
+                    # Keepalive: haelt die Verbindung waehrend langer Pausen (z.B. Gespraechs-Auswahl) offen
+                    # und laesst eine getrennte Verbindung beim Schreiben auffliegen
+                    yield ": keepalive\n\n"
+                    continue
+                yield f"data: {json.dumps(item)}\n\n"
+        finally:
+            core.unsubscribe(q)
 
-    return Response(gen(), mimetype="text/event-stream")
+    return Response(gen(), mimetype="text/event-stream", headers={"Cache-Control": "no-cache"})
 
 
 @app.route("/api/review/open", methods=["POST"])

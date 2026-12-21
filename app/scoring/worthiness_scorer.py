@@ -56,6 +56,28 @@ def _chunked(items: list, size: int):
         yield i, items[i:i + size]
 
 
+# Ollama nutzt je nach VRAM nur 4096 Token Kontext (16 GB -> 4096). Passen Prompt UND Antwort nicht hinein,
+# verwirft Ollama mitten in der Antwort die Haelfte des Kontexts (inkl. der Anweisung) - das Modell
+# liefert dann kein brauchbares "results". Deshalb wird ein Batch auch nach Textmenge begrenzt
+# (~6000 Zeichen Nutzdaten + Prompt ~ 2300 Token, dazu ~120 Token Antwort je Eintrag).
+_MAX_BATCH_CHARS = 6000
+
+
+def _chunk_by_budget(items: list, max_items: int, max_chars: int = _MAX_BATCH_CHARS):
+    """Wie _chunked, schliesst aber zusaetzlich einen Batch ab, wenn die Nutzdaten max_chars ueberschreiten
+    (mindestens 1 Eintrag pro Batch). Liefert (Offset, Batch)."""
+    start, size, chars = 0, 0, 0
+    for i, item in enumerate(items):
+        item_chars = len(json.dumps(item, ensure_ascii=False))
+        if size and (size >= max_items or chars + item_chars > max_chars):
+            yield start, items[start:i]
+            start, size, chars = i, 0, 0
+        size += 1
+        chars += item_chars
+    if size:
+        yield start, items[start:]
+
+
 def _fallback_results(count: int, score: float = _FALLBACK_SCORE) -> list[dict]:
     reason = _FALLBACK_REASON if score >= 50 else "LLM-Scoring nicht verfuegbar (Ollama nicht erreichbar/Fehler) - Eintrag verworfen."
     return [
@@ -162,6 +184,7 @@ def _call_llm(client, model: str, payloads: list[dict], system_prompt: str = _SY
                 "humor_score": 0.0,
                 "interest_score": 0.0,
                 "reason": "LLM-Antwort fuer dieses Fenster fehlte/ungueltig - Fallback.",
+                "missing": True,
             })
     return results
 
@@ -218,14 +241,26 @@ def score_windows(
 
     results: list[dict] = [None] * len(payloads)
 
-    for offset, chunk in _chunked(payloads, max(1, batch_size)):
+    for offset, chunk in _chunk_by_budget(payloads, max(1, batch_size)):
         try:
             chunk_results = _call_llm(client, llm_model, chunk, system_prompt, fallback_score)
         except Exception as e:
             print(f"[Scoring] LLM-Aufruf fehlgeschlagen ({e}) - Fallback fuer dieses Batch.")
             chunk_results = _fallback_results(len(chunk), fallback_score)
 
+        # Fehlende/ungueltige Einzelergebnisse einmal einzeln nachfragen (kleiner Prompt, passt sicher in den Kontext)
         for i, r in enumerate(chunk_results):
+            if len(chunk) > 1 and r.get("missing"):
+                try:
+                    retry = _call_llm(client, llm_model, [chunk[i]], system_prompt, fallback_score)[0]
+                    if not retry.get("missing"):
+                        print(f"[Scoring] Eintrag {offset + i + 1} im zweiten Versuch (einzeln) bewertet.")
+                        chunk_results[i] = retry
+                except Exception as e:
+                    print(f"[Scoring] Einzel-Nachfrage fuer Eintrag {offset + i + 1} fehlgeschlagen ({e}).")
+
+        for i, r in enumerate(chunk_results):
+            r.pop("missing", None)
             results[offset + i] = r
 
     return results

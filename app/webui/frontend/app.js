@@ -152,6 +152,12 @@ function updateActionButtons() {
 
 function connectEvents() {
   const es = new EventSource("/api/events");
+  let wasOpen = false;
+  es.onopen = () => {
+    // Nach einem Verbindungsabriss koennen Events (z.B. "fertig") verpasst worden sein -> Zustand abgleichen
+    if (wasOpen) resyncAfterReconnect();
+    wasOpen = true;
+  };
   es.onmessage = (e) => {
     const { event, data } = JSON.parse(e.data);
     switch (event) {
@@ -174,6 +180,16 @@ function connectEvents() {
   es.onerror = () => {
     // Browser versucht automatisch neu zu verbinden.
   };
+}
+
+// Bewusst nur Busy-Zustand + offene Gespraechs-Auswahl (kein applyState: das wuerde ungespeicherte Einstellungen ueberschreiben)
+async function resyncAfterReconnect() {
+  const s = await apiGet("/api/state");
+  if (typeof s.busy !== "boolean") return;
+  if (s.busy !== state.busy) setBusy(s.busy);
+  if (s.conversationReview && document.getElementById("conversationReviewModal").classList.contains("hidden")) {
+    openConversationReview(s.conversationReview);
+  }
 }
 
 // ------------------------------------------------------------
