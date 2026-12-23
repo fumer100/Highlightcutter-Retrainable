@@ -81,7 +81,7 @@ def _chunk_by_budget(items: list, max_items: int, max_chars: int = _MAX_BATCH_CH
 def _fallback_results(count: int, score: float = _FALLBACK_SCORE) -> list[dict]:
     reason = _FALLBACK_REASON if score >= 50 else "LLM-Scoring nicht verfuegbar (Ollama nicht erreichbar/Fehler) - Eintrag verworfen."
     return [
-        {"score": score, "humor_score": 0.0, "interest_score": 0.0, "reason": reason}
+        {"score": score, "humor_score": 0.0, "interest_score": 0.0, "reason": reason, "fallback": True}
         for _ in range(count)
     ]
 
@@ -260,7 +260,9 @@ def score_windows(
                     print(f"[Scoring] Einzel-Nachfrage fuer Eintrag {offset + i + 1} fehlgeschlagen ({e}).")
 
         for i, r in enumerate(chunk_results):
-            r.pop("missing", None)
+            # "fallback" = kein echtes LLM-Ergebnis (nicht cachen!)
+            if r.pop("missing", False):
+                r["fallback"] = True
             results[offset + i] = r
 
     return results

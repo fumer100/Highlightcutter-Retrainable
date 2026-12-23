@@ -1,0 +1,4 @@
+{
+  "llm_model": "qwen3:14b",
+  "whisper_model_size": "large-v3"
+}

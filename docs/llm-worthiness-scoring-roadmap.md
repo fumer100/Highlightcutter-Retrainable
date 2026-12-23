@@ -674,3 +674,14 @@ Umgesetzt in `app/scoring/conversation_segmenter.py` + `_analyze_segments`:
   YOLO-Event liegt. Mit `conversation_review=False` (oder ohne UI, z.B. CLI) gilt der Vorschlag automatisch.
   Bei mehreren Videos erscheint der Dialog pro Video, sobald dessen Analyse soweit ist.
   `_gespraeche.txt` zeigt die tatsaechliche Auswahl (`BEHALTEN 8/12 Saetze`).
+- **Caches (`cache/conversation/`):** Die LLM-Bewertung wird pro Video + Themenbloecke + Modell + Spiel-Kontext
+  gecacht (ein Neulauf mit anderen Puffern kostet keine LLM-Zeit; die Vorschlags-Schwelle wird frisch angewendet;
+  Fallback-Ergebnisse werden nie gecacht). Die bestaetigte Auswahl wird pro Video + Themenbloecke gespeichert und
+  im Dialog vorausgewaehlt (`Gespeicherte Auswahl`); mit `conversation_auto_reuse` entfaellt der Dialog dann.
+  Aendern sich Transkript oder Blockbildung, passen Caches nicht mehr und werden ignoriert.
+- **Dialog:** Sortierung nach Zeit/Score und "Themen unter der Vorschlags-Schwelle ausblenden" (angehakte Themen
+  bleiben sichtbar).
+- **Whisper:** `whisper_audio_track` (global; N-te Audiospur per ffmpeg als 16-kHz-WAV, z.B. Mikrofon auf eigener
+  OBS-Spur) und `whisper_initial_prompt` (Fachbegriffe/Insider pro Spiel). Beide sind Teil des Transkript-Caches.
+- **Globale Einstellungen** (LLM, Whisper-Modell/-Spur, Encoding) werden in `config/global_settings.json` gespeichert
+  und ueberleben Neustarts; "Zuruecksetzen" betrifft nur die Einstellungen des aktuellen Spiels.

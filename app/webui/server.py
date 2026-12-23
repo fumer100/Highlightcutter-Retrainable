@@ -55,6 +55,7 @@ from app.extractor.frame_extractor import FrameExtractor
 from app.training.trainer import Trainer
 from app.training.training_history import append_history, build_training_overview, compute_dataset_snapshot
 from config.game_settings import get_game_settings, pop_game_settings, save_game_settings
+from config.global_settings import get_global_settings, save_global_settings
 from config.games import (
     GAMES,
     GAMES_CONFIG_FILE,
@@ -114,8 +115,11 @@ SETTINGS_SCHEMA = [
     ("enable_speech_to_text", "Speech-to-Text aktiv", "bool", "Audiospur transkribieren, damit das LLM Humor/Kommentare mitbewerten kann"),
     ("whisper_model_size", "Whisper-Modellgroesse", "choice", "Groesser = genauer aber langsamer (tiny/base/small/medium/large-v3)"),
     ("whisper_language", "Whisper-Sprache (leer = Auto)", "text", "Sprachcode wie 'de' oder 'en', leer lassen fuer automatische Erkennung"),
+    ("whisper_audio_track", "Whisper: Audio-Spur (0 = Standard)", "int", "Liegt dein Mikrofon in OBS auf einer eigenen Tonspur, trage hier ihre Nummer ein (1 = erste Spur, 2 = zweite ...). Whisper hoert dann nur diese Spur - ohne Spielgeraeusche werden Woerter und Sprechpausen viel zuverlaessiger erkannt. 0 = Standard (erste Spur). Gilt fuer alle Spiele; hat das Video weniger Spuren, wird Spur 1 genutzt"),
+    ("whisper_initial_prompt", "Whisper: Fachbegriffe/Insider", "text", "Namen und Begriffe, die Whisper richtig schreiben soll, z.B. 'Battlefield 6, BF6, Arquator, Roblox, Gamescom'. Am besten als kurze Wortliste oder Satz. Aenderungen starten die Transkription fuer das Video neu (eigener Cache)"),
     ("enable_conversation_mode", "Gespraechsmodus (Beta)", "bool", "Zusaetzlich zu den Gameplay-Highlights werden Gespraeche/lustige Momente aus dem Transkript uebernommen. Das LLM fasst sie zu Themen zusammen (Titel, Score, Vorschlag), du waehlst vor dem Export, welche Themen und Saetze rein kommen. Innerhalb der Auswahl werden Sprechpausen per Jump-Cut entfernt, ausser dort passiert etwas (YOLO-Event/Lachen). Transkribiert automatisch (Whisper) und braucht ein erreichbares LLM"),
     ("conversation_review", "Gespraech: Auswahl vor dem Export", "bool", "An: vor der finalen Timeline oeffnet sich eine Liste mit Themen und Saetzen, du waehlst aus. Aus: der LLM-Vorschlag (Score ab Vorschlags-Schwelle) wird automatisch uebernommen"),
+    ("conversation_auto_reuse", "Gespraech: Gespeicherte Auswahl automatisch nutzen", "bool", "Deine bestaetigte Auswahl wird pro Video gespeichert. Aus: der Dialog oeffnet sich erneut, die letzte Auswahl ist vorausgewaehlt. An: gibt es fuer dieses Video (und dieselben Themenbloecke) schon eine gespeicherte Auswahl, wird sie ohne Dialog uebernommen - praktisch, wenn du nur Puffer/Jump-Cuts aenderst. Aendert sich das Transkript oder die Blockbildung, wird wieder gefragt"),
     ("conversation_topic_gap_sec", "Gespraech: Themenwechsel-Pause (s)", "float", "Sprechpause ab dieser Laenge beendet einen Themenblock"),
     ("conversation_max_block_sec", "Gespraech: Max. Blocklaenge (s)", "float", "Laengere Bloecke werden an der groessten Pause geteilt und einzeln bewertet"),
     ("conversation_min_speech_sec", "Gespraech: Min. Sprechzeit pro Block (s)", "float", "Bloecke mit weniger gesprochener Zeit werden nicht bewertet"),
@@ -135,10 +139,10 @@ SETTINGS_SCHEMA = [
     ("ml_duplicate_threshold", "ML: Duplikat-Schwelle", "float", "Frames, die einem schon gespeicherten Frame so aehnlich sind (mittlere Grauwert-Abweichung 0-255), werden uebersprungen"),
 ]
 
-# Rechner-/Dienst-bezogen und daher fuer ALLE Spiele gleich (nicht pro Spiel gespeichert)
+# Rechner-/Dienst-bezogen und daher fuer ALLE Spiele gleich (gespeichert in config/global_settings.json)
 GLOBAL_SETTINGS = {
     "use_gpu_encoding", "nvenc_cq", "crf", "max_parallel_cuts",
-    "llm_provider", "llm_model", "ollama_base_url", "llm_batch_size", "whisper_model_size",
+    "llm_provider", "llm_model", "ollama_base_url", "llm_batch_size", "whisper_model_size", "whisper_audio_track",
 }
 
 CHOICE_OPTIONS = {
@@ -314,6 +318,7 @@ class Core:
     def __init__(self):
         self.current_game = next(iter(GAMES), None)
         self.cfg = Config(yolo_model_path=None)
+        self._load_global_cfg()
         self._load_game_cfg(self.current_game)
         self._dataset_managers = {}
         self._pipeline_controllers = {}
@@ -505,7 +510,8 @@ class Core:
         if typ == "bool":
             return bool(raw)
         if typ == "int":
-            return int(raw)
+            value = int(raw)
+            return max(0, value) if attr == "whisper_audio_track" else value
         if typ == "float":
             value = float(raw)
             if value != value or value in (float("inf"), float("-inf")):
@@ -515,6 +521,25 @@ class Core:
             return str(raw).lstrip()  # abschliessendes Leerzeichen ("timeline - ") muss erhalten bleiben
         text = str(raw).strip()  # "text" | "choice"
         return (text or None) if attr == "whisper_language" else text
+
+    def _load_global_cfg(self):
+        """Wendet die gespeicherten spielunabhaengigen Einstellungen (LLM, Whisper, Encoding) auf self.cfg an."""
+        saved = get_global_settings()
+        for attr, _label, typ, _desc in SETTINGS_SCHEMA:
+            if attr in GLOBAL_SETTINGS and attr in saved:
+                try:
+                    setattr(self.cfg, attr, self._coerce_setting(attr, typ, saved[attr]))
+                except (ValueError, TypeError):
+                    pass
+
+    def _persist_global_cfg(self):
+        """Speichert nur die vom Standard abweichenden spielunabhaengigen Werte."""
+        defaults = Config()
+        diff = {}
+        for attr, _label, _typ, _desc in SETTINGS_SCHEMA:
+            if attr in GLOBAL_SETTINGS and getattr(self.cfg, attr) != getattr(defaults, attr):
+                diff[attr] = getattr(self.cfg, attr)
+        save_global_settings(diff)
 
     def _load_game_cfg(self, name):
         """Setzt die spielbezogenen Einstellungen auf Standard + gespeicherte Werte des Spiels."""
@@ -554,18 +579,22 @@ class Core:
                 errors.append(attr)
 
         customized = False
-        if self.current_game:
-            try:
+        try:
+            self._persist_global_cfg()
+            if self.current_game:
                 customized = self._persist_game_cfg(self.current_game)
-            except OSError as e:
-                return {"ok": False, "errors": [], "error": f"Einstellungen konnten nicht gespeichert werden: {e}"}
+        except OSError as e:
+            return {"ok": False, "errors": [], "error": f"Einstellungen konnten nicht gespeichert werden: {e}"}
 
         return {"ok": not errors, "errors": errors, "game": self.current_game, "customized": customized}
 
     def reset_settings(self):
+        """Setzt die Einstellungen des aktuellen Spiels zurueck. Spielunabhaengige Werte (LLM, Whisper,
+        Encoding) bleiben bewusst erhalten - sie gelten fuer alle Spiele."""
         defaults = Config()
         for attr, _label, _typ, _desc in SETTINGS_SCHEMA:
-            setattr(self.cfg, attr, getattr(defaults, attr))
+            if attr not in GLOBAL_SETTINGS:
+                setattr(self.cfg, attr, getattr(defaults, attr))
         if self.current_game:
             try:
                 save_game_settings(self.current_game, {})

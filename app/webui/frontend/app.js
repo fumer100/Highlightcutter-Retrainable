@@ -359,6 +359,9 @@ function bindEvents() {
   document.getElementById("timelineNamesStartBtn").addEventListener("click", startFcpxmlWithNames);
   document.getElementById("timelineNamesCancelBtn").addEventListener("click", closeTimelineNamesModal);
   document.getElementById("convSuggestedBtn").addEventListener("click", () => setConvSelection("suggested"));
+  document.getElementById("convSavedBtn").addEventListener("click", () => setConvSelection("saved"));
+  document.getElementById("convSort").addEventListener("change", applyConvView);
+  document.getElementById("convHideLow").addEventListener("change", applyConvView);
   document.getElementById("convAllBtn").addEventListener("click", () => setConvSelection("all"));
   document.getElementById("convNoneBtn").addEventListener("click", () => setConvSelection("none"));
   document.getElementById("convConfirmBtn").addEventListener("click", () => submitConversationReview(false));
@@ -849,7 +852,7 @@ function closeTimelineNamesModal() {
 // Popup "Gespraeche auswaehlen" (Gespraechsmodus, Beta): Themen + Saetze vor der finalen Timeline
 // ------------------------------------------------------------
 
-const convState = { topics: [], hasEvents: false };  // [{data, box, details, sentences: [{data, box, row}]}]
+const convState = { topics: [], hasEvents: false, saved: null };  // [{data, box, details, sentences: [{data, box, row}]}]
 
 function convSentenceSeconds(s) {
   return Math.max(0, s.data.end - s.data.start);
@@ -915,14 +918,40 @@ function refreshConvTopic(t) {
 
 function setConvSelection(mode) {
   convState.topics.forEach((t) => {
-    const on = mode === "all" || (mode === "suggested" && t.data.suggested);
+    const savedIds = convState.saved ? convState.saved.selection[String(t.data.id)] : null;
     t.sentences.forEach((s) => {
+      let on = false;
+      if (mode === "all") on = true;
+      else if (mode === "suggested") on = !!t.data.suggested;
+      else if (mode === "saved") on = !!savedIds && savedIds.includes(s.data.id);
       s.box.checked = on;
       s.row.classList.toggle("off", !on);
     });
     refreshConvTopic(t);
   });
   updateConvSummary();
+  applyConvView();
+}
+
+// Sortierung + "Fuellstoff ausblenden": ausgeblendet werden nur Themen unter der Vorschlags-Schwelle,
+// die aktuell NICHT angehakt sind - angehakte Themen bleiben immer sichtbar.
+function applyConvView() {
+  const list = document.getElementById("convTopicList");
+  const bySort = document.getElementById("convSort").value;
+  const hideLow = document.getElementById("convHideLow").checked;
+  const ordered = [...convState.topics];
+  if (bySort === "score") ordered.sort((a, b) => b.data.score - a.data.score || a.data.start - b.data.start);
+  else ordered.sort((a, b) => a.data.start - b.data.start);
+
+  let hidden = 0;
+  ordered.forEach((t) => {
+    const anyChecked = t.sentences.some((s) => s.box.checked);
+    const hide = hideLow && !t.data.suggested && !anyChecked;
+    t.details.classList.toggle("conv-hidden", hide);
+    if (hide) hidden += 1;
+    list.appendChild(t.details);
+  });
+  document.getElementById("convHiddenInfo").textContent = hidden ? `${hidden} Themen ausgeblendet` : "";
 }
 
 function openConversationReview(items) {
@@ -930,6 +959,7 @@ function openConversationReview(items) {
   list.innerHTML = "";
   convState.topics = [];
   convState.hasEvents = !!items.has_events;
+  convState.saved = items.saved || null;
 
   items.topics.forEach((topic) => {
     const details = document.createElement("details");
@@ -1012,8 +1042,19 @@ function openConversationReview(items) {
 
   document.getElementById("convReviewHint").textContent =
     `${items.video}: ${items.topics.length} Themen gefunden. Hake an, was in die Timeline soll – ganze Themen oder einzelne ` +
-    `Sätze (Thema aufklappen). Die Jump-Cuts werden nur über die gewählten Sätze gelegt.`;
-  setConvSelection("suggested");
+    `Sätze (Thema aufklappen). Die Jump-Cuts werden nur über die gewählten Sätze gelegt.` +
+    (convState.saved ? ` Deine gespeicherte Auswahl vom ${convState.saved.saved_at} ist vorausgewählt.` : "");
+
+  document.getElementById("convSavedBtn").classList.toggle("hidden", !convState.saved);
+  document.getElementById("convSort").value = "time";
+  const hideLow = document.getElementById("convHideLow");
+  hideLow.checked = false;
+  hideLow.disabled = items.threshold === null || items.threshold === undefined;
+  document.getElementById("convHideLowText").textContent = hideLow.disabled
+    ? "Themen unter der Vorschlags-Schwelle ausblenden"
+    : `Themen unter Score ${Math.round(items.threshold)} ausblenden (angehakte bleiben sichtbar)`;
+
+  setConvSelection(convState.saved ? "saved" : "suggested");
   document.getElementById("conversationReviewModal").classList.remove("hidden");
   syncBusyOverlay();
 }

@@ -20,6 +20,10 @@ der Nutzer in einem Auswahl-Dialog, ohne Dialog gilt der Vorschlag):
 """
 
 import bisect
+import hashlib
+import json
+import time
+from pathlib import Path
 
 import numpy as np
 
@@ -154,11 +158,117 @@ def _build_block_payload(block: dict, rms, times, loud_threshold, cfg, game_name
     return payload
 
 
-def score_conversation_blocks(blocks: list[dict], rms, times, cfg, game_name=None, game_context=None):
+# ----------------------------------------------------------------------
+# Caches: LLM-Bewertung und gespeicherte Auswahl pro Video
+# ----------------------------------------------------------------------
+
+_CACHE_DIR = Path(__file__).resolve().parent.parent.parent / "cache" / "conversation"
+_CACHE_FORMAT = "v1"
+
+
+def _sha1(*parts: str) -> str:
+    return hashlib.sha1("|".join(parts).encode("utf-8")).hexdigest()
+
+
+def blocks_fingerprint(blocks: list[dict]) -> str:
+    """Identifiziert die Themenbloecke (Zeitgrenzen, Satzanzahl, Text). Aendert sich das Transkript oder
+    die Blockbildung, passen gespeicherte Bewertungen/Auswahlen nicht mehr und werden nicht verwendet."""
+    return _sha1(*[
+        f"{round(b['start'], 2)}-{round(b['end'], 2)}-{len(b['segments'])}-"
+        + _sha1(*[s.text for s in b["segments"]])
+        for b in blocks
+    ])
+
+
+def _video_identity(video_path: str) -> str | None:
+    try:
+        video_file = Path(video_path).resolve()
+        stat = video_file.stat()
+    except OSError:
+        return None
+    return f"{video_file}|{stat.st_size}|{stat.st_mtime}"
+
+
+def _score_cache_file(video_path: str, cfg, game_name, game_context, blocks: list[dict]) -> Path | None:
+    identity = _video_identity(video_path)
+    if identity is None:
+        return None
+    key = _sha1(identity, blocks_fingerprint(blocks), cfg.llm_provider, cfg.llm_model, game_name or "",
+                json.dumps(game_context or {}, sort_keys=True, ensure_ascii=False), str(bool(cfg.ignore_audio)),
+                _sha1(_CONVERSATION_PROMPT), _CACHE_FORMAT)
+    return _CACHE_DIR / "scores" / f"{key}.json"
+
+
+def _load_score_cache(cache_file: Path | None, expected: int) -> list[dict] | None:
+    if cache_file is None or not cache_file.is_file():
+        return None
+    try:
+        data = json.loads(cache_file.read_text(encoding="utf-8"))
+        if len(data) != expected:
+            return None
+        return [{"score": float(d["score"]), "humor_score": float(d["humor_score"]),
+                 "interest_score": float(d["interest_score"]), "reason": str(d["reason"]),
+                 "title": str(d.get("title", ""))} for d in data]
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+
+
+def _save_score_cache(cache_file: Path, results: list[dict]) -> None:
+    keys = ("score", "humor_score", "interest_score", "reason", "title")
+    try:
+        cache_file.parent.mkdir(parents=True, exist_ok=True)
+        cache_file.write_text(json.dumps([{k: r.get(k, "") for k in keys} for r in results], ensure_ascii=False),
+                              encoding="utf-8")
+    except OSError as e:
+        print(f"[Gespraech] LLM-Cache konnte nicht gespeichert werden: {e}")
+
+
+def _selection_cache_file(video_path: str, blocks: list[dict]) -> Path | None:
+    identity = _video_identity(video_path)
+    if identity is None:
+        return None
+    return _CACHE_DIR / "selections" / f"{_sha1(identity, blocks_fingerprint(blocks), _CACHE_FORMAT)}.json"
+
+
+def load_saved_selection(video_path: str, blocks: list[dict]) -> dict | None:
+    """Zuletzt bestaetigte Auswahl fuer genau diese Themenbloecke dieses Videos:
+    {"saved_at": "TT.MM.JJJJ HH:MM", "selection": {Themen-Index: [Satz-Indizes]}} oder None."""
+    cache_file = _selection_cache_file(video_path, blocks)
+    if cache_file is None or not cache_file.is_file():
+        return None
+    try:
+        data = json.loads(cache_file.read_text(encoding="utf-8"))
+        selection = {int(k): [int(i) for i in v] for k, v in data["selection"].items()}
+        if any(k < 0 or k >= len(blocks) for k in selection):
+            return None
+        return {"saved_at": str(data.get("saved_at", "")), "selection": selection}
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return None
+
+
+def save_selection(video_path: str, blocks: list[dict], selection: dict) -> None:
+    cache_file = _selection_cache_file(video_path, blocks)
+    if cache_file is None:
+        return
+    try:
+        cache_file.parent.mkdir(parents=True, exist_ok=True)
+        cache_file.write_text(json.dumps({
+            "saved_at": time.strftime("%d.%m.%Y %H:%M"),
+            "selection": {str(k): list(v) for k, v in selection.items()},
+        }), encoding="utf-8")
+    except OSError as e:
+        print(f"[Gespraech] Auswahl konnte nicht gespeichert werden: {e}")
+
+
+def score_conversation_blocks(blocks: list[dict], rms, times, cfg, game_name=None, game_context=None,
+                              video_path: str | None = None):
     """Bewertet Bloecke per LLM (Titel, Scores, Begruendung). Gibt (ALLE bewerteten Bloecke, Log-Zeilen)
     zurueck. Ab conversation_interest_threshold gilt ein Block als "suggested" (Vorschlag); ob er
     wirklich rein kommt, entscheidet entweder der Nutzer (Auswahl-Dialog) oder - ohne Dialog -
     automatisch dieser Vorschlag.
+
+    video_path: aktiviert den Cache der LLM-Antworten (pro Video, Bloecke, Modell, Spiel-Kontext). So kostet ein
+    erneuter Lauf mit z.B. anderen Puffern keine LLM-Zeit; die Vorschlags-Schwelle wird immer frisch angewendet.
 
     Faellt das LLM aus, ist kein Block ein Vorschlag (Fail-Closed): bei langen Aufnahmen wuerde
     "alles Gesprochene behalten" das Highlight-Video fluten.
@@ -169,16 +279,23 @@ def score_conversation_blocks(blocks: list[dict], rms, times, cfg, game_name=Non
     loud_threshold = float(np.percentile(rms, 75.0)) if rms is not None and len(rms) else 0.0
     payloads = [_build_block_payload(b, rms, times, loud_threshold, cfg, game_name, game_context) for b in blocks]
 
-    print(f"\n[Gespraech] Bewerte {len(payloads)} Gespraechs-Bloecke per LLM ({cfg.llm_provider}/{cfg.llm_model}) ...")
-    results = score_windows(
-        payloads,
-        llm_model=cfg.llm_model,
-        batch_size=cfg.llm_batch_size,
-        provider=cfg.llm_provider,
-        ollama_base_url=cfg.ollama_base_url,
-        system_prompt=_CONVERSATION_PROMPT,
-        fallback_score=0.0,
-    )
+    cache_file = _score_cache_file(video_path, cfg, game_name, game_context, blocks) if video_path else None
+    results = _load_score_cache(cache_file, len(blocks)) if cache_file else None
+    if results is not None:
+        print(f"\n[Gespraech] LLM-Bewertung aus Cache geladen ({len(results)} Bloecke, kein LLM-Aufruf noetig).")
+    else:
+        print(f"\n[Gespraech] Bewerte {len(payloads)} Gespraechs-Bloecke per LLM ({cfg.llm_provider}/{cfg.llm_model}) ...")
+        results = score_windows(
+            payloads,
+            llm_model=cfg.llm_model,
+            batch_size=cfg.llm_batch_size,
+            provider=cfg.llm_provider,
+            ollama_base_url=cfg.ollama_base_url,
+            system_prompt=_CONVERSATION_PROMPT,
+            fallback_score=0.0,
+        )
+        if cache_file and not any(r.get("fallback") for r in results):
+            _save_score_cache(cache_file, results)
 
     scored_blocks = []
     rows = []
@@ -224,13 +341,16 @@ def group_events(detections: dict, gap_sec: float) -> list[tuple[float, str]]:
 
 
 def build_review_items(blocks: list[dict], video_name: str, events: list | None = None,
-                       action_windows: list | None = None) -> dict:
+                       action_windows: list | None = None, saved: dict | None = None,
+                       threshold: float | None = None) -> dict:
     """Auswahl-Daten fuer die Oberflaeche (JSON-tauglich): Themen mit ihren Saetzen.
     Ein "Satz" ist ein Whisper-Segment; seine id ist der Index im Block.
 
     events: Ergebnis von group_events (YOLO-Ereignisse). Pro Satz werden die Ereignisse im Zeitbereich
     mitgegeben; "covered" = liegt in einem Gameplay-Fenster (action_windows), faellt also auch dann nicht
-    weg, wenn der Satz abgewaehlt wird."""
+    weg, wenn der Satz abgewaehlt wird.
+    saved: Ergebnis von load_saved_selection (zuletzt bestaetigte Auswahl) - wird im Dialog vorausgewaehlt.
+    threshold: Vorschlags-Schwelle (fuer "Themen unter der Schwelle ausblenden")."""
     events = events or []
     event_times = [t for t, _ in events]
     windows = [(w["start"], w["end"]) for w in (action_windows or [])]
@@ -261,7 +381,14 @@ def build_review_items(blocks: list[dict], video_name: str, events: list | None 
             "suggested": block["suggested"],
             "sentences": sentences,
         })
-    return {"video": video_name, "has_events": bool(events), "topics": topics}
+    return {
+        "video": video_name,
+        "has_events": bool(events),
+        "threshold": threshold,
+        "saved": {"saved_at": saved["saved_at"],
+                  "selection": {str(k): v for k, v in saved["selection"].items()}} if saved else None,
+        "topics": topics,
+    }
 
 
 def apply_selection(blocks: list[dict], selection: dict | None, rows: list[dict]) -> list[dict]:

@@ -77,6 +77,8 @@ from app.scoring.conversation_segmenter import (
     build_review_items,
     format_conversation_log,
     group_events,
+    load_saved_selection,
+    save_selection,
     score_conversation_blocks,
     shape_selected_spans,
 )
@@ -180,10 +182,13 @@ class Config:
     enable_speech_to_text: bool = False
     whisper_model_size: str = "small"  # tiny|base|small|medium|large-v3
     whisper_language: str | None = None  # None = Auto-Erkennung
+    whisper_audio_track: int = 0  # 0 = Standard (erste Spur); N >= 1 = N-te Audiospur, z.B. Mikrofon auf eigener OBS-Spur
+    whisper_initial_prompt: str = ""  # Fachbegriffe/Namen/Insider, die Whisper richtig schreiben soll (Wortliste oder Beispielsatz)
 
     # --- Gespraechsmodus (ruhige, aber interessante Gespraeche; braucht Whisper + LLM, nur Solo-Pipeline) ---
     enable_conversation_mode: bool = False
     conversation_review: bool = True  # Themen/Saetze vor dem Export in der Oberflaeche auswaehlen (aus = LLM-Vorschlag gilt automatisch)
+    conversation_auto_reuse: bool = False  # gibt es zu diesem Video schon eine bestaetigte Auswahl (gleiche Themenbloecke), wird sie ohne Dialog uebernommen
     conversation_topic_gap_sec: float = 6.0  # so lange Sprechpause = Thema zuende, neuer Block
     conversation_max_block_sec: float = 90.0  # laengere Bloecke werden an der groessten Pause geteilt (fuer die LLM-Bewertung)
     conversation_min_speech_sec: float = 4.0  # Bloecke mit weniger Gesprochenem werden gar nicht erst bewertet
@@ -1227,6 +1232,8 @@ def _analyze_segments(video_path: str, cfg: Config, progress_callback=None, canc
                 language=cfg.whisper_language,
                 progress_callback=progress_callback,
                 cancel_event=cancel_event,
+                audio_track=cfg.whisper_audio_track,
+                initial_prompt=cfg.whisper_initial_prompt,
             )
             if cancel_event is not None and cancel_event.is_set():
                 raise RuntimeError("Vorgang abgebrochen.")
@@ -1250,21 +1257,28 @@ def _analyze_segments(video_path: str, cfg: Config, progress_callback=None, canc
             else:
                 scored_blocks, conversation_rows = score_conversation_blocks(
                     build_conversation_blocks(transcript_segments, cfg),
-                    rms, times, cfg, game_name=game_name, game_context=game_context,
+                    rms, times, cfg, game_name=game_name, game_context=game_context, video_path=video_path,
                 )
                 empty_result["conversation_rows"] = conversation_rows
 
                 selection = None
                 if scored_blocks and cfg.conversation_review and conversation_review is not None:
-                    print("[Gespraech] Warte auf deine Themen-/Satz-Auswahl in der Oberflaeche ...")
-                    review_events = group_events(
-                        {t: names for t, names in detections.items() if t in trigger_times},
-                        cfg.ml_event_group_gap_sec,
-                    )
-                    selection = conversation_review(build_review_items(
-                        scored_blocks, os.path.basename(video_path), review_events, merged_windows))
-                    if selection is None or (cancel_event is not None and cancel_event.is_set()):
-                        raise RuntimeError("Vorgang abgebrochen.")
+                    saved = load_saved_selection(video_path, scored_blocks)
+                    if saved and cfg.conversation_auto_reuse:
+                        print(f"[Gespraech] Gespeicherte Auswahl vom {saved['saved_at']} wird automatisch uebernommen.")
+                        selection = saved["selection"]
+                    else:
+                        print("[Gespraech] Warte auf deine Themen-/Satz-Auswahl in der Oberflaeche ...")
+                        review_events = group_events(
+                            {t: names for t, names in detections.items() if t in trigger_times},
+                            cfg.ml_event_group_gap_sec,
+                        )
+                        selection = conversation_review(build_review_items(
+                            scored_blocks, os.path.basename(video_path), review_events, merged_windows,
+                            saved=saved, threshold=cfg.conversation_interest_threshold))
+                        if selection is None or (cancel_event is not None and cancel_event.is_set()):
+                            raise RuntimeError("Vorgang abgebrochen.")
+                        save_selection(video_path, scored_blocks, selection)
                 conversation_blocks = apply_selection(scored_blocks, selection, conversation_rows)
 
         if not merged_windows and not conversation_blocks:

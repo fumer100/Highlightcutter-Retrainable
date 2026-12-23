@@ -368,6 +368,19 @@ select {
 .modal-content.conv-modal { width: 900px; }
 .conv-toolbar { display: flex; align-items: center; gap: 8px; margin-bottom: 10px; }
 .conv-toolbar .btn { padding: 5px 12px; font-size: 12.5px; }
+.conv-toolbar .btn.hidden { display: none; }
+.conv-view { gap: 16px; font-size: 12.5px; color: var(--text-dim); }
+.conv-view select {
+  background: var(--bg-alt);
+  border: 1px solid var(--panel-border);
+  color: var(--text);
+  border-radius: 5px;
+  padding: 3px 6px;
+  margin-left: 4px;
+  color-scheme: dark;
+}
+.conv-hide-low { display: inline-flex; align-items: center; gap: 4px; cursor: pointer; }
+.conv-topic.conv-hidden { display: none; }
 .conv-summary { font-size: 12.5px; color: var(--text-dim); }
 .conv-topic-list {
   overflow-y: auto;
