@@ -81,6 +81,7 @@ function applyState(s) {
   state.classes = s.classes;
   state.modelPath = s.modelPath;
   state.hasModel = s.hasModel !== false;
+  state.canReexport = !!s.canReexport;
   state.datasetStats = s.datasetStats || {};
   state.firstModelMinLabeled = s.firstModelMinLabeled || 20;
   renderGameDropdown();
@@ -144,6 +145,9 @@ function updateActionButtons() {
     document.getElementById(id).disabled = state.busy || needsModel;
   });
   document.getElementById("coopCancelBtn").disabled = !state.busy;
+  const reexport = document.getElementById("reexportBtn");
+  reexport.classList.toggle("hidden", !state.canReexport);
+  reexport.disabled = !!state.busy || !!needsModel;
 }
 
 // ------------------------------------------------------------
@@ -175,6 +179,7 @@ function connectEvents() {
       case "modelTestResult": onModelTestResult(data); break;
       case "firstModelReady": onFirstModelReady(data); break;
       case "conversationReview": openConversationReview(data); break;
+      case "lastExport": state.canReexport = !!data.available; updateActionButtons(); break;
     }
   };
   es.onerror = () => {
@@ -361,7 +366,17 @@ function bindEvents() {
   document.getElementById("convSuggestedBtn").addEventListener("click", () => setConvSelection("suggested"));
   document.getElementById("convSavedBtn").addEventListener("click", () => setConvSelection("saved"));
   document.getElementById("convSort").addEventListener("change", applyConvView);
+  setupMlSettingsToggle();
   document.getElementById("convHideLow").addEventListener("change", applyConvView);
+  document.getElementById("convSearch").addEventListener("input", applyConvView);
+  document.getElementById("convUndoBtn").addEventListener("click", undoConvSelection);
+  document.addEventListener("keydown", onConvKeydown);
+  document.getElementById("reexportBtn").addEventListener("click", async () => {
+    if (state.busy) return;
+    setBusy(true);
+    const res = await apiPost("/api/reexport_last");
+    if (!res.ok) { setBusy(false); showToast(res.error, "error"); }
+  });
   document.getElementById("convAllBtn").addEventListener("click", () => setConvSelection("all"));
   document.getElementById("convNoneBtn").addEventListener("click", () => setConvSelection("none"));
   document.getElementById("convConfirmBtn").addEventListener("click", () => submitConversationReview(false));
@@ -852,7 +867,248 @@ function closeTimelineNamesModal() {
 // Popup "Gespraeche auswaehlen" (Gespraechsmodus, Beta): Themen + Saetze vor der finalen Timeline
 // ------------------------------------------------------------
 
-const convState = { topics: [], hasEvents: false, saved: null };  // [{data, box, details, sentences: [{data, box, row}]}]
+const convState = {
+  topics: [], hasEvents: false, saved: null,   // topics: [{data, box, details, summary, count, sentences: [{data, box, row, textEl}]}]
+  undo: [], lastState: null, anchor: null, cursor: null, estimateSeq: 0, estimateTimer: null,
+  token: 0, submitting: false,   // token: zaehlt geoeffnete Dialoge (verhindert, dass eine alte Antwort einen neuen Dialog schliesst)
+};
+
+// ---- Auswahl-Zustand: Rueckgaengig ----
+
+function convSnapshot() {
+  return convState.topics.map((t) => t.sentences.map((s) => (s.box.checked ? "1" : "0")).join("")).join("|");
+}
+
+function convRestore(snapshot) {
+  const parts = snapshot.split("|");
+  convState.topics.forEach((t, i) => {
+    t.sentences.forEach((s, j) => {
+      const on = parts[i][j] === "1";
+      s.box.checked = on;
+      s.row.classList.toggle("off", !on);
+    });
+    refreshConvTopic(t);
+  });
+}
+
+// Jede Aenderung der Auswahl laeuft hier durch: Undo-Stand merken, Zusammenfassung + Laengen-Schaetzung aktualisieren
+function afterSelectionChange() {
+  const snap = convSnapshot();
+  if (convState.lastState !== null && snap !== convState.lastState) {
+    convState.undo.push(convState.lastState);
+    if (convState.undo.length > 100) convState.undo.shift();
+  }
+  convState.lastState = snap;
+  document.getElementById("convUndoBtn").disabled = convState.undo.length === 0;
+  updateConvSummary();
+  applyConvView();
+  scheduleConvEstimate();
+}
+
+function undoConvSelection() {
+  if (!convState.undo.length) return;
+  const snap = convState.undo.pop();
+  convRestore(snap);
+  convState.lastState = snap;
+  document.getElementById("convUndoBtn").disabled = convState.undo.length === 0;
+  updateConvSummary();
+  applyConvView();
+  scheduleConvEstimate();
+}
+
+// ---- Laenge nach Jump-Cuts (Server rechnet mit derselben Logik wie der Export) ----
+
+function convSelectionPayload() {
+  const selected = {};
+  convState.topics.forEach((t) => {
+    selected[t.data.id] = t.sentences.filter((s) => s.box.checked).map((s) => s.data.id);
+  });
+  return selected;
+}
+
+function scheduleConvEstimate() {
+  clearTimeout(convState.estimateTimer);
+  const seq = ++convState.estimateSeq;
+  convState.estimateTimer = setTimeout(async () => {
+    const res = await apiPost("/api/conversation_estimate", { selected: convSelectionPayload() });
+    if (seq !== convState.estimateSeq) return;  // neuere Auswahl ist schon unterwegs
+    const el = document.getElementById("convEstimate");
+    el.textContent = res.ok ? `≈ ${formatClock(res.seconds)} nach Jump-Cuts (${res.clips} Clips)` : "";
+  }, 350);
+}
+
+// ---- Vorhoeren ----
+
+const convAudio = new Audio();
+let convPlayingBtn = null;
+
+function stopConvAudio() {
+  convAudio.pause();
+  if (convPlayingBtn) { convPlayingBtn.textContent = "▶"; convPlayingBtn.classList.remove("playing"); }
+  convPlayingBtn = null;
+}
+
+function playConvSnippet(btn, start, end) {
+  const wasThis = convPlayingBtn === btn;
+  stopConvAudio();
+  if (wasThis) return;
+  convPlayingBtn = btn;
+  btn.textContent = "…";
+  btn.classList.add("playing");
+  convAudio.src = `/api/conversation_audio?start=${encodeURIComponent(start)}&end=${encodeURIComponent(end)}`;
+  convAudio.onplaying = () => { if (convPlayingBtn === btn) btn.textContent = "⏸"; };
+  convAudio.onended = () => { if (convPlayingBtn === btn) stopConvAudio(); };
+  convAudio.onerror = () => {
+    if (convPlayingBtn === btn) { stopConvAudio(); showToast("Vorhören nicht möglich (ffmpeg/Audiospur?).", "warn"); }
+  };
+  convAudio.play().catch(() => {});
+}
+
+function makeConvPlayBtn(start, end, title) {
+  const btn = document.createElement("button");
+  btn.type = "button";
+  btn.className = "conv-play";
+  btn.textContent = "▶";
+  btn.title = title;
+  btn.addEventListener("click", (e) => {
+    e.preventDefault();  // kein Auf-/Zuklappen bzw. Anhaken durch den umgebenden Eintrag
+    e.stopPropagation();
+    playConvSnippet(btn, start, end);
+  });
+  return btn;
+}
+
+// ---- Benachrichtigung, wenn der Dialog wartet und der Tab im Hintergrund ist ----
+
+let convTitleTimer = null;
+const convBaseTitle = document.title;
+
+function stopConvNotify() {
+  clearInterval(convTitleTimer);
+  convTitleTimer = null;
+  document.title = convBaseTitle;
+}
+
+function notifyConvWaiting() {
+  if (!document.hidden && document.hasFocus()) return;
+  try {
+    const ctx = new (window.AudioContext || window.webkitAudioContext)();
+    [0, 0.22].forEach((delay) => {
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.frequency.value = 880;
+      gain.gain.value = 0.08;
+      osc.connect(gain).connect(ctx.destination);
+      osc.start(ctx.currentTime + delay);
+      osc.stop(ctx.currentTime + delay + 0.15);
+    });
+  } catch (e) { /* Ton ist nur ein Extra */ }
+  clearInterval(convTitleTimer);
+  let on = false;
+  convTitleTimer = setInterval(() => {
+    on = !on;
+    document.title = on ? "🔔 Auswahl wartet!" : convBaseTitle;
+  }, 900);
+}
+
+window.addEventListener("focus", stopConvNotify);
+document.addEventListener("visibilitychange", () => { if (!document.hidden) stopConvNotify(); });
+
+// ---- Tastatur: Cursor ueber sichtbare Themen/Saetze ----
+
+function convCursorItems() {
+  const items = [];
+  convState.topics.forEach((t) => {
+    if (t.details.classList.contains("conv-hidden")) return;
+    items.push({ kind: "topic", t, el: t.summary });
+    if (t.details.open) {
+      t.sentences.forEach((s) => { if (!s.row.classList.contains("conv-hidden")) items.push({ kind: "sentence", t, s, el: s.row }); });
+    }
+  });
+  // in DOM-Reihenfolge (Sortierung kann von der Erzeugungsreihenfolge abweichen)
+  const order = [...document.querySelectorAll("#convTopicList summary, #convTopicList .conv-sentence")];
+  return items.sort((a, b) => order.indexOf(a.el) - order.indexOf(b.el));
+}
+
+function setConvCursor(item) {
+  document.querySelectorAll("#convTopicList .conv-cursor").forEach((el) => el.classList.remove("conv-cursor"));
+  convState.cursor = item ? item.el : null;
+  if (item) {
+    item.el.classList.add("conv-cursor");
+    item.el.scrollIntoView({ block: "nearest" });
+  }
+}
+
+function moveConvCursor(delta) {
+  const items = convCursorItems();
+  if (!items.length) return;
+  const idx = items.findIndex((it) => it.el === convState.cursor);
+  setConvCursor(items[idx === -1 ? 0 : Math.max(0, Math.min(items.length - 1, idx + delta))]);
+}
+
+function currentConvItem() {
+  return convCursorItems().find((it) => it.el === convState.cursor) || null;
+}
+
+function toggleConvItem(item) {
+  if (item.kind === "sentence") {
+    item.s.box.checked = !item.s.box.checked;
+    item.s.row.classList.toggle("off", !item.s.box.checked);
+    refreshConvTopic(item.t);
+  } else {
+    const on = !(item.t.box.checked);
+    item.t.sentences.forEach((s) => { s.box.checked = on; s.row.classList.toggle("off", !on); });
+    refreshConvTopic(item.t);
+  }
+  afterSelectionChange();
+}
+
+function onConvKeydown(e) {
+  if (document.getElementById("conversationReviewModal").classList.contains("hidden")) return;
+  const typing = e.target.matches && e.target.matches("input[type='search'], select");
+  const mod = e.ctrlKey || e.metaKey;
+
+  if (mod && e.key === "Enter") { e.preventDefault(); submitConversationReview(false); return; }
+  if (mod && e.key.toLowerCase() === "z" && !typing) { e.preventDefault(); undoConvSelection(); return; }
+  if (e.key === "Escape" && e.target.id === "convSearch") {
+    e.target.value = "";
+    e.target.blur();
+    applyConvView();
+    return;
+  }
+  if (typing) {
+    if (e.key === "ArrowDown") { e.preventDefault(); e.target.blur(); moveConvCursor(1); }
+    return;
+  }
+  // Fokus auf einem Haken/Knopf in der Liste wuerde Leertaste/Enter doppelt ausloesen
+  if (e.target.closest && e.target.closest("#convTopicList") && e.target !== e.currentTarget) e.target.blur();
+  if (e.key === "/") { e.preventDefault(); document.getElementById("convSearch").focus(); return; }
+
+  const item = currentConvItem();
+  switch (e.key) {
+    case "ArrowDown": e.preventDefault(); moveConvCursor(1); break;
+    case "ArrowUp": e.preventDefault(); moveConvCursor(-1); break;
+    case " ": if (item) { e.preventDefault(); toggleConvItem(item); } break;
+    case "ArrowRight":
+      if (item && item.kind === "topic") { e.preventDefault(); item.t.details.open = true; }
+      break;
+    case "ArrowLeft":
+      if (item && item.kind === "sentence") { e.preventDefault(); setConvCursor({ el: item.t.summary }); }
+      else if (item && item.kind === "topic") { e.preventDefault(); item.t.details.open = false; }
+      break;
+    case "Enter":
+      if (item && item.kind === "topic") { e.preventDefault(); item.t.details.open = !item.t.details.open; }
+      break;
+    case "p": case "P":
+      if (item) {
+        e.preventDefault();
+        const btn = item.el.querySelector(".conv-play");
+        if (btn) btn.click();
+      }
+      break;
+    default: break;
+  }
+}
 
 function convSentenceSeconds(s) {
   return Math.max(0, s.data.end - s.data.start);
@@ -888,7 +1144,7 @@ function convEventCounts(sentences) {
 }
 
 function updateConvSummary() {
-  let topics = 0, sentences = 0, seconds = 0, kept = 0, dropped = 0;
+  let topics = 0, sentences = 0, seconds = 0, kept = 0, dropped = 0, droppedSuggested = 0;
   convState.topics.forEach((t) => {
     t.sentences.forEach((s) => {
       s.data.events.forEach((ev) => {
@@ -898,11 +1154,13 @@ function updateConvSummary() {
     });
     const picked = t.sentences.filter((s) => s.box.checked);
     if (picked.length) topics += 1;
+    else if (t.data.suggested) droppedSuggested += 1;
     sentences += picked.length;
     picked.forEach((s) => { seconds += convSentenceSeconds(s); });
   });
   let text = `${topics} Themen, ${sentences} Sätze ausgewählt (ca. ${formatClock(seconds)} Sprechzeit)`;
   if (convState.hasEvents) text += `  ·  🎯 ${kept} Events enthalten, ${dropped} fallen weg`;
+  if (droppedSuggested) text += `  ·  ${droppedSuggested} Vorschläge abgewählt`;
   const el = document.getElementById("convSummary");
   el.textContent = text;
   el.classList.toggle("warn", convState.hasEvents && dropped > 0);
@@ -929,24 +1187,40 @@ function setConvSelection(mode) {
     });
     refreshConvTopic(t);
   });
-  updateConvSummary();
-  applyConvView();
+  afterSelectionChange();
 }
 
-// Sortierung + "Fuellstoff ausblenden": ausgeblendet werden nur Themen unter der Vorschlags-Schwelle,
-// die aktuell NICHT angehakt sind - angehakte Themen bleiben immer sichtbar.
+// Sortierung, Suche und "Fuellstoff ausblenden". Ausgeblendet werden nur Themen unter der Vorschlags-Schwelle,
+// die aktuell NICHT angehakt sind - angehakte Themen bleiben immer sichtbar. Bei aktiver Suche bleiben nur
+// Themen/Saetze mit Treffer sichtbar (Themen mit Treffer klappen auf).
 function applyConvView() {
   const list = document.getElementById("convTopicList");
   const bySort = document.getElementById("convSort").value;
   const hideLow = document.getElementById("convHideLow").checked;
+  const query = document.getElementById("convSearch").value.trim().toLowerCase();
   const ordered = [...convState.topics];
   if (bySort === "score") ordered.sort((a, b) => b.data.score - a.data.score || a.data.start - b.data.start);
   else ordered.sort((a, b) => a.data.start - b.data.start);
 
   let hidden = 0;
   ordered.forEach((t) => {
-    const anyChecked = t.sentences.some((s) => s.box.checked);
-    const hide = hideLow && !t.data.suggested && !anyChecked;
+    let hide = false;
+    if (query) {
+      const titleHit = (t.data.title + " " + t.data.reason).toLowerCase().includes(query);
+      let anyHit = false;
+      t.sentences.forEach((s) => {
+        const hit = s.data.text.toLowerCase().includes(query);
+        s.row.classList.toggle("conv-hidden", !hit && !titleHit);
+        s.row.classList.toggle("conv-match", hit);
+        anyHit = anyHit || hit;
+      });
+      hide = !titleHit && !anyHit;
+      if (anyHit) t.details.open = true;
+    } else {
+      t.sentences.forEach((s) => { s.row.classList.remove("conv-hidden", "conv-match"); });
+      const anyChecked = t.sentences.some((s) => s.box.checked);
+      hide = hideLow && !t.data.suggested && !anyChecked;
+    }
     t.details.classList.toggle("conv-hidden", hide);
     if (hide) hidden += 1;
     list.appendChild(t.details);
@@ -957,9 +1231,18 @@ function applyConvView() {
 function openConversationReview(items) {
   const list = document.getElementById("convTopicList");
   list.innerHTML = "";
+  stopConvAudio();
+  clearTimeout(convState.estimateTimer);
+  convState.token += 1;
   convState.topics = [];
+  convState.undo = [];
+  convState.lastState = null;
+  convState.anchor = null;
+  convState.cursor = null;
   convState.hasEvents = !!items.has_events;
   convState.saved = items.saved || null;
+  document.getElementById("convSearch").value = "";
+  document.getElementById("convEstimate").textContent = "";
 
   items.topics.forEach((topic) => {
     const details = document.createElement("details");
@@ -980,6 +1263,8 @@ function openConversationReview(items) {
     meta.className = "conv-meta";
     const count = document.createElement("span");
     meta.append(`${formatClock(topic.start)} – ${formatClock(topic.end)}  ·  Humor ${topic.humor} · Interesse ${topic.interest}  ·  `, count);
+    meta.append(" ", makeConvPlayBtn(topic.start, Math.min(topic.end, topic.start + 60),
+      "Thema vorhören (die ersten 60 Sekunden, Taste P)"));
     const reason = document.createElement("div");
     reason.className = "conv-reason";
     reason.textContent = topic.reason;
@@ -999,7 +1284,8 @@ function openConversationReview(items) {
 
     const body = document.createElement("div");
     body.className = "conv-sentences";
-    const entry = { data: topic, box, details, count, sentences: [] };
+    const entry = { data: topic, box, details, summary, count, sentences: [] };
+    summary.addEventListener("click", () => setConvCursor({ el: summary }));
 
     topic.sentences.forEach((sentence) => {
       const row = document.createElement("label");
@@ -1014,15 +1300,34 @@ function openConversationReview(items) {
       text.textContent = sentence.text;
       textWrap.appendChild(text);
       if (sentence.events.length) textWrap.appendChild(makeConvEventChips(sentence.events));
-      row.append(sBox, time, textWrap);
+      row.append(sBox, time, textWrap,
+        makeConvPlayBtn(sentence.start, sentence.end + 0.3, "Satz vorhören (Taste P)"));
       body.appendChild(row);
 
       const s = { data: sentence, box: sBox, row };
       entry.sentences.push(s);
+      sBox.addEventListener("click", (e) => {
+        setConvCursor({ el: row });
+        // Shift+Klick: alle Saetze zwischen dem zuletzt angeklickten und diesem uebernehmen den neuen Zustand
+        if (e.shiftKey && convState.anchor && convState.anchor !== s) {
+          const flat = convState.topics
+            .filter((t) => !t.details.classList.contains("conv-hidden"))
+            .flatMap((t) => t.sentences.filter((x) => !x.row.classList.contains("conv-hidden")));
+          const a = flat.indexOf(convState.anchor), b = flat.indexOf(s);
+          if (a !== -1 && b !== -1) {
+            flat.slice(Math.min(a, b), Math.max(a, b) + 1).forEach((x) => {
+              x.box.checked = sBox.checked;
+              x.row.classList.toggle("off", !sBox.checked);
+            });
+            convState.topics.forEach(refreshConvTopic);
+          }
+        }
+        convState.anchor = s;
+      });
       sBox.addEventListener("change", () => {
         row.classList.toggle("off", !sBox.checked);
         refreshConvTopic(entry);
-        updateConvSummary();
+        afterSelectionChange();
       });
     });
 
@@ -1032,7 +1337,7 @@ function openConversationReview(items) {
         s.row.classList.toggle("off", !box.checked);
       });
       refreshConvTopic(entry);
-      updateConvSummary();
+      afterSelectionChange();
     });
 
     details.append(summary, body);
@@ -1040,8 +1345,9 @@ function openConversationReview(items) {
     convState.topics.push(entry);
   });
 
+  const pos = items.position && items.position.total > 1 ? `Video ${items.position.index} von ${items.position.total} – ` : "";
   document.getElementById("convReviewHint").textContent =
-    `${items.video}: ${items.topics.length} Themen gefunden. Hake an, was in die Timeline soll – ganze Themen oder einzelne ` +
+    `${pos}${items.video}: ${items.topics.length} Themen gefunden. Hake an, was in die Timeline soll – ganze Themen oder einzelne ` +
     `Sätze (Thema aufklappen). Die Jump-Cuts werden nur über die gewählten Sätze gelegt.` +
     (convState.saved ? ` Deine gespeicherte Auswahl vom ${convState.saved.saved_at} ist vorausgewählt.` : "");
 
@@ -1055,24 +1361,36 @@ function openConversationReview(items) {
     : `Themen unter Score ${Math.round(items.threshold)} ausblenden (angehakte bleiben sichtbar)`;
 
   setConvSelection(convState.saved ? "saved" : "suggested");
+  document.getElementById("convUndoBtn").disabled = true;
   document.getElementById("conversationReviewModal").classList.remove("hidden");
   syncBusyOverlay();
+  const first = convCursorItems()[0];
+  if (first) setConvCursor(first);
+  notifyConvWaiting();
 }
 
 function closeConversationReview() {
   document.getElementById("conversationReviewModal").classList.add("hidden");
+  stopConvAudio();
+  stopConvNotify();
+  clearTimeout(convState.estimateTimer);
   convState.topics = [];
   syncBusyOverlay();
 }
 
 async function submitConversationReview(cancel) {
-  const selected = {};
-  convState.topics.forEach((t) => {
-    selected[t.data.id] = t.sentences.filter((s) => s.box.checked).map((s) => s.data.id);
-  });
-  const res = await apiPost("/api/conversation_review", { selected, cancel });
-  if (!res.ok) { showToast(res.error || "Auswahl konnte nicht gesendet werden.", "error"); return; }
-  closeConversationReview();
+  if (convState.submitting) return;  // Doppelklick / Strg+Enter waehrend die Antwort noch unterwegs ist
+  convState.submitting = true;
+  const token = convState.token;
+  try {
+    const res = await apiPost("/api/conversation_review", { selected: convSelectionPayload(), cancel });
+    if (!res.ok) { showToast(res.error || "Auswahl konnte nicht gesendet werden.", "error"); return; }
+    // Der Server schickt den Dialog fuer das naechste Video oft schon, bevor diese Antwort ankommt - dann
+    // ist inzwischen ein neuer Dialog offen und darf nicht mitgeschlossen werden.
+    if (convState.token === token) closeConversationReview();
+  } finally {
+    convState.submitting = false;
+  }
 }
 
 // ------------------------------------------------------------
@@ -1310,6 +1628,8 @@ function renderSettings(schema) {
   const lists = {
     ml: document.getElementById("settingsListMl"),
     cutter: document.getElementById("settingsListCutter"),
+    ai: document.getElementById("settingsListAi"),
+    conversation: document.getElementById("settingsListConv"),
   };
   Object.values(lists).forEach((el) => { el.innerHTML = ""; });
   schema.forEach((item) => {
@@ -1360,6 +1680,84 @@ function renderSettings(schema) {
   const ignoreAudio = document.querySelector('#settingsBody [data-attr="ignore_audio"]');
   if (ignoreAudio) ignoreAudio.addEventListener("change", updateAudioSettingsVisibility);
   updateAudioSettingsVisibility();
+  setupConversationSettings();
+}
+
+// ML-Einstellungen sind selten noetig: standardmaessig eingeklappt, der Zustand wird im Browser gemerkt
+function setupMlSettingsToggle() {
+  const section = document.getElementById("mlSettingsSection");
+  const toggle = document.getElementById("mlSettingsToggle");
+  const stored = localStorage.getItem("mlSettingsCollapsed");
+  section.classList.toggle("collapsed", stored === null ? true : stored === "1");
+  const flip = () => {
+    const collapsed = section.classList.toggle("collapsed");
+    localStorage.setItem("mlSettingsCollapsed", collapsed ? "1" : "0");
+  };
+  toggle.addEventListener("click", flip);
+  toggle.addEventListener("keydown", (e) => {
+    if (e.key === "Enter" || e.key === " ") { e.preventDefault(); flip(); }
+  });
+}
+
+// Jump-Cut-Stile: setzen Pausen-Schwelle und Padding gemeinsam (die Einzelwerte bleiben frei aenderbar)
+const JUMPCUT_PRESETS = {
+  straff: { conversation_cut_gap_sec: 0.35, conversation_pad_sec: 0.10 },
+  normal: { conversation_cut_gap_sec: 0.6, conversation_pad_sec: 0.2 },
+  locker: { conversation_cut_gap_sec: 1.0, conversation_pad_sec: 0.3 },
+};
+
+function setupConversationSettings() {
+  const master = document.querySelector('#settingsListConv [data-attr="enable_conversation_mode"]');
+  if (!master) return;
+  const gapInput = document.querySelector('#settingsListConv [data-attr="conversation_cut_gap_sec"]');
+  const padInput = document.querySelector('#settingsListConv [data-attr="conversation_pad_sec"]');
+
+  // Ohne aktivierten Gesprächsmodus sind alle weiteren Gesprächs-Einstellungen ausgeblendet
+  const applyVisibility = () => {
+    document.querySelectorAll("#settingsListConv .setting-row").forEach((row) => {
+      if (row.dataset.setting !== "enable_conversation_mode") row.classList.toggle("conv-off", !master.checked);
+    });
+  };
+  master.addEventListener("change", applyVisibility);
+  applyVisibility();
+
+  if (!gapInput || !padInput) return;
+  const row = document.createElement("div");
+  row.className = "setting-row wide";
+  row.dataset.setting = "jumpcut_preset";
+  const label = document.createElement("label");
+  const labelText = document.createElement("span");
+  labelText.textContent = "Gespräch: Jump-Cut-Stil";
+  label.append(labelText, makeInfoIcon(
+    "Schnellwahl für Pausen-Schwelle und Padding: straff (0,35 s / 0,10 s) schneidet fast jede Atempause, " +
+    "normal (0,6 s / 0,2 s), locker (1,0 s / 0,3 s) lässt natürliche Pausen stehen. Die Einzelwerte darunter bleiben änderbar; " +
+    "weichen sie ab, steht hier „eigene“. Gilt erst nach „Übernehmen“."));
+  const select = document.createElement("select");
+  ["straff", "normal", "locker", "eigene"].forEach((name) => {
+    const option = document.createElement("option");
+    option.value = name;
+    option.textContent = name;
+    select.appendChild(option);
+  });
+  row.append(label, select);
+  gapInput.closest(".setting-row").before(row);
+  applyVisibility();
+
+  const sync = () => {
+    const gap = parseFloat(gapInput.value), pad = parseFloat(padInput.value);
+    const match = Object.entries(JUMPCUT_PRESETS).find(([, p]) =>
+      Math.abs(p.conversation_cut_gap_sec - gap) < 0.005 && Math.abs(p.conversation_pad_sec - pad) < 0.005);
+    select.value = match ? match[0] : "eigene";
+  };
+  select.addEventListener("change", () => {
+    const preset = JUMPCUT_PRESETS[select.value];
+    if (!preset) return;
+    gapInput.value = preset.conversation_cut_gap_sec;
+    padInput.value = preset.conversation_pad_sec;
+  });
+  gapInput.addEventListener("input", sync);
+  padInput.addEventListener("input", sync);
+  sync();
 }
 
 // Einstellungen fuer das tatsaechliche Schneiden/Rendern per ffmpeg (Encoding, parallele Schnitte).
@@ -1441,10 +1839,26 @@ function onLog(msg) {
   coopEl.scrollTop = coopEl.scrollHeight;
 }
 
+// Restzeit-Schaetzung pro Phase: aus der bisher verstrichenen Zeit und dem Fortschritt hochgerechnet
+const progressTrack = { phase: null, t0: 0 };
+
+function formatEta(seconds) {
+  const s = Math.max(1, Math.round(seconds));
+  return s >= 60 ? `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")} min` : `${s} s`;
+}
+
 function onProgress(phase, pct) {
-  document.getElementById("phaseLabel").textContent = `Phase: ${phase} (${pct.toFixed(0)}%)`;
+  const now = Date.now();
+  if (progressTrack.phase !== phase || pct < 1) {
+    progressTrack.phase = phase;
+    progressTrack.t0 = now;
+  }
+  let text = `Phase: ${phase} (${pct.toFixed(0)}%)`;
+  const elapsed = (now - progressTrack.t0) / 1000;
+  if (pct >= 8 && pct < 100 && elapsed >= 3) text += ` – noch ca. ${formatEta(elapsed * (100 - pct) / pct)}`;
+  document.getElementById("phaseLabel").textContent = text;
   document.getElementById("subProgress").style.width = `${pct}%`;
-  document.getElementById("coopPhaseLabel").textContent = `Phase: ${phase} (${pct.toFixed(0)}%)`;
+  document.getElementById("coopPhaseLabel").textContent = text;
   document.getElementById("coopSubProgress").style.width = `${pct}%`;
 }
 

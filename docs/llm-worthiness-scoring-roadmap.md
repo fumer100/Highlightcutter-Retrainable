@@ -685,3 +685,14 @@ Umgesetzt in `app/scoring/conversation_segmenter.py` + `_analyze_segments`:
   OBS-Spur) und `whisper_initial_prompt` (Fachbegriffe/Insider pro Spiel). Beide sind Teil des Transkript-Caches.
 - **Globale Einstellungen** (LLM, Whisper-Modell/-Spur, Encoding) werden in `config/global_settings.json` gespeichert
   und ueberleben Neustarts; "Zuruecksetzen" betrifft nur die Einstellungen des aktuellen Spiels.
+- **UX-Paket Auswahl-Dialog:** Vorhoeren per ▶ (ffmpeg-WAV-Ausschnitt, alle Tonspuren gemischt, nur fuer das Video der
+  offenen Auswahl), Tastatur (↑↓, Leertaste, →←, P, /, Strg+Z, Strg+Enter), Shift+Klick-Bereich, Textsuche,
+  Rueckgaengig, Live-Laenge nach Jump-Cuts (`/api/conversation_estimate`, gleiche Logik wie der Export),
+  Ton + Tab-Blinken bei wartendem Dialog im Hintergrund-Tab.
+- **Mehrere Videos (FCPXML-Export):** Die Analyse des naechsten Videos startet, sobald das vorherige an der Auswahl
+  wartet (`Core._pipelined_results`); die Dialoge kommen strikt in Videoreihenfolge ("Video 2 von 3"). Das Log
+  jeder Analyse wird thread-sicher erfasst. Gilt nicht fuer "ML Pipeline + FCPXML".
+- **Timeline:** Themen-Titel stehen im Clip-Namen (`Clip 003 - Titel`) und als Marker am Themenanfang.
+- **"Gespraechs-Auswahl bearbeiten":** wiederholt den letzten FCPXML-Export mit offenem Dialog (Caches -> schnell).
+- **Einstellungen:** eigene Gruppe "Gespraechsmodus" (Felder nur bei aktivem Modus), Jump-Cut-Stile straff/normal/locker,
+  Fortschritt der LLM-Bewertung mit Restzeit-Schaetzung.

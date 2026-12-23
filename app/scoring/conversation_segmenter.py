@@ -261,7 +261,7 @@ def save_selection(video_path: str, blocks: list[dict], selection: dict) -> None
 
 
 def score_conversation_blocks(blocks: list[dict], rms, times, cfg, game_name=None, game_context=None,
-                              video_path: str | None = None):
+                              video_path: str | None = None, progress_callback=None):
     """Bewertet Bloecke per LLM (Titel, Scores, Begruendung). Gibt (ALLE bewerteten Bloecke, Log-Zeilen)
     zurueck. Ab conversation_interest_threshold gilt ein Block als "suggested" (Vorschlag); ob er
     wirklich rein kommt, entscheidet entweder der Nutzer (Auswahl-Dialog) oder - ohne Dialog -
@@ -285,6 +285,14 @@ def score_conversation_blocks(blocks: list[dict], rms, times, cfg, game_name=Non
         print(f"\n[Gespraech] LLM-Bewertung aus Cache geladen ({len(results)} Bloecke, kein LLM-Aufruf noetig).")
     else:
         print(f"\n[Gespraech] Bewerte {len(payloads)} Gespraechs-Bloecke per LLM ({cfg.llm_provider}/{cfg.llm_model}) ...")
+
+        def report(done: int, total: int) -> None:
+            print(f"[Gespraech] LLM-Bewertung {done}/{total} Bloecke")
+            if progress_callback is not None:
+                progress_callback("Gespräche bewerten", done / total * 100)
+
+        if progress_callback is not None:
+            progress_callback("Gespräche bewerten", 0.0)
         results = score_windows(
             payloads,
             llm_model=cfg.llm_model,
@@ -293,6 +301,7 @@ def score_conversation_blocks(blocks: list[dict], rms, times, cfg, game_name=Non
             ollama_base_url=cfg.ollama_base_url,
             system_prompt=_CONVERSATION_PROMPT,
             fallback_score=0.0,
+            progress_callback=report,
         )
         if cache_file and not any(r.get("fallback") for r in results):
             _save_score_cache(cache_file, results)
@@ -436,6 +445,22 @@ def shape_selected_spans(block: dict, rms, times, trigger_times, cfg, video_dura
             else:
                 spans.append((s, e))
     return spans
+
+
+def estimate_selection(blocks: list[dict], selection: dict, rms, times, trigger_times, cfg,
+                       video_duration: float) -> dict:
+    """Laenge der Gespraechs-Clips NACH den Jump-Cuts fuer eine (evtl. noch unfertige) Auswahl -
+    dieselbe Berechnung wie im Export, aber ohne Ausgabe. Fuer die Live-Anzeige im Auswahl-Dialog."""
+    seconds, clips = 0.0, 0
+    for t_idx, block in enumerate(blocks):
+        total = len(block["segments"])
+        chosen = sorted({i for i in selection.get(t_idx, []) if 0 <= i < total})
+        if not chosen:
+            continue
+        spans = shape_selected_spans({**block, "selected": chosen}, rms, times, trigger_times, cfg, video_duration)
+        seconds += sum(e - s for s, e in spans)
+        clips += len(spans)
+    return {"seconds": round(seconds, 1), "clips": clips}
 
 
 def shape_block_spans(

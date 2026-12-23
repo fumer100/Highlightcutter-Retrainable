@@ -197,6 +197,7 @@ def score_windows(
     ollama_base_url: str = _DEFAULT_OLLAMA_URL,
     system_prompt: str = _SYSTEM_PROMPT,
     fallback_score: float = _FALLBACK_SCORE,
+    progress_callback=None,
 ) -> list[dict]:
     """
     payloads: Liste strukturierter Fenster-Beschreibungen (siehe
@@ -264,5 +265,8 @@ def score_windows(
             if r.pop("missing", False):
                 r["fallback"] = True
             results[offset + i] = r
+
+        if progress_callback is not None:
+            progress_callback(offset + len(chunk), len(payloads))
 
     return results

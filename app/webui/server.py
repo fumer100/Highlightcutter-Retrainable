@@ -49,6 +49,7 @@ from app.core.adaptive_thresholds import resolve_ml_params
 from app.core.fast_scan import collect_events
 from app.export.naming import build_combined_stem, build_timeline_stems, resolve_stems
 from app.export.combine import find_format_mismatch, format_label
+from app.scoring.transcriber import count_audio_streams
 from app.core.model_tester import test_model_on_video
 from app.dataset.dataset_manager import DatasetManager
 from app.extractor.frame_extractor import FrameExtractor
@@ -144,6 +145,9 @@ GLOBAL_SETTINGS = {
     "use_gpu_encoding", "nvenc_cq", "crf", "max_parallel_cuts",
     "llm_provider", "llm_model", "ollama_base_url", "llm_batch_size", "whisper_model_size", "whisper_audio_track",
 }
+
+# Einstellungen der Spalte "YOLO / LLM / Whisper" (zusaetzlich zu allen Namen mit yolo_/llm_/ollama_/whisper_)
+AI_SETTINGS = {"cache_yolo_analysis", "scoring_mode", "min_worthiness_score", "enable_speech_to_text"}
 
 CHOICE_OPTIONS = {
     "scoring_mode": ["legacy", "llm"],
@@ -314,6 +318,26 @@ class _LogStream:
         pass
 
 
+class _AnyEvent:
+    """Event-Ersatz: gilt als gesetzt, wenn der aeussere Abbruch ODER ein eigenes Stop-Signal gesetzt ist.
+    set() loest nur das eigene Signal aus - der aeussere Abbruch-Event (und damit die Fehlermeldung des
+    Workers) bleibt unberuehrt."""
+
+    def __init__(self, outer):
+        self._outer = outer
+        self._own = threading.Event()
+
+    def is_set(self) -> bool:
+        return self._outer.is_set() or self._own.is_set()
+
+    def set(self) -> None:
+        self._own.set()
+
+
+MAX_SNIPPET_SEC = 120.0
+SNIPPET_DIR = Path(tempfile.gettempdir()) / "highlight_cutter_audio"
+
+
 class Core:
     def __init__(self):
         self.current_game = next(iter(GAMES), None)
@@ -327,7 +351,10 @@ class Core:
         self._subscribers_lock = threading.Lock()
         self.cancel_event = None
         self.last_test_output = None
-        self._conv_review = None  # {"event": Event, "items": dict, "result": dict | None} solange der Auswahl-Dialog offen ist
+        self._conv_review = None  # {"event", "items", "result", "tools"} solange der Auswahl-Dialog offen ist
+        self._review_cond = threading.Condition()
+        self._review_turn = 0  # welches Video (Index) als naechstes seinen Auswahl-Dialog zeigen darf
+        self.last_export = None  # Parameter des letzten FCPXML-Exports mit Gespraechsmodus (fuer "Auswahl bearbeiten")
 
     # ------------------------------------------------------------
     # Interna
@@ -352,13 +379,27 @@ class Core:
             if q in self._subscribers:
                 self._subscribers.remove(q)
 
-    def _conversation_review_for(self, cancel_event):
+    def _conversation_review_for(self, cancel_event, idx=None, total=1, release=None):
         """Callback fuer den Gespraechsmodus: schickt Themen/Saetze an die Oberflaeche und blockiert
-        den Analyse-Thread, bis der Nutzer bestaetigt (oder abbricht)."""
-        def review(items: dict):
-            slot = {"event": threading.Event(), "items": items, "result": None}
+        den Analyse-Thread, bis der Nutzer bestaetigt (oder abbricht).
+
+        idx/total/release: nur bei mehreren Videos mit ueberlappender Analyse (siehe _pipelined_results).
+        release() gibt die Analyse des naechsten Videos frei, sobald dieses hier an der Auswahl wartet;
+        die Dialoge selbst kommen strikt in Videoreihenfolge."""
+        def review(items: dict, tools: dict | None = None):
+            if release is not None:
+                release()
+            if idx is not None:
+                with self._review_cond:
+                    while self._review_turn < idx:
+                        if cancel_event.is_set():
+                            raise RuntimeError("Vorgang abgebrochen.")
+                        self._review_cond.wait(0.5)
+
+            shown = {**items, "position": {"index": (idx or 0) + 1, "total": total}}
+            slot = {"event": threading.Event(), "items": shown, "result": None, "tools": tools or {}}
             self._conv_review = slot
-            self._push("conversationReview", items)
+            self._push("conversationReview", shown)
             try:
                 while not slot["event"].wait(0.5):
                     if cancel_event.is_set():
@@ -366,7 +407,61 @@ class Core:
                 return slot["result"]
             finally:
                 self._conv_review = None
+                if idx is not None:
+                    self._advance_review_turn(idx + 1)
         return review
+
+    def _advance_review_turn(self, turn: int) -> None:
+        with self._review_cond:
+            self._review_turn = max(self._review_turn, turn)
+            self._review_cond.notify_all()
+
+    def _pipelined_results(self, videos: list, analyze, cancel_event):
+        """Analysiert mehrere Videos und liefert (Index, Ergebnis) in Videoreihenfolge.
+
+        Die Analyse des naechsten Videos startet, sobald die vorherige an der Gespraechs-Auswahl wartet (oder
+        fertig ist) - so arbeitet die Analyse weiter, waehrend du auswaehlst. Ohne Auswahl-Dialog ist es
+        identisch zum sequentiellen Ablauf. analyze(idx, video, release, cancel) -> Ergebnis."""
+        n = len(videos)
+        stop = _AnyEvent(cancel_event)
+        self._review_turn = 0
+        gates = [threading.Event() for _ in range(n)]
+        finished = [threading.Event() for _ in range(n)]
+        results = [None] * n
+        errors = [None] * n
+
+        def run(i):
+            try:
+                results[i] = analyze(i, videos[i], gates[i].set, stop)
+            except BaseException as e:  # noqa: BLE001 - wird im Worker-Thread erneut ausgeloest
+                errors[i] = e
+            finally:
+                gates[i].set()
+                finished[i].set()
+                self._advance_review_turn(i + 1)
+
+        def launcher():
+            for i in range(n):
+                if stop.is_set():
+                    return
+                threading.Thread(target=run, args=(i,), daemon=True).start()
+                while not gates[i].wait(0.5):
+                    if stop.is_set():
+                        return
+                if errors[i] is not None:
+                    return
+
+        threading.Thread(target=launcher, daemon=True).start()
+        try:
+            for i in range(n):
+                while not finished[i].wait(0.5):
+                    if cancel_event.is_set():
+                        raise RuntimeError("Vorgang abgebrochen.")
+                if errors[i] is not None:
+                    raise errors[i]
+                yield i, results[i]
+        finally:
+            stop.set()  # beendet wartende Nachzuegler-Threads (nur intern, loest kein "abgebrochen" aus)
 
     def submit_conversation_review(self, selected, cancel: bool = False):
         """selected: {Themen-Index: [Satz-Indizes]} (JSON-Schluessel sind Strings)."""
@@ -382,6 +477,52 @@ class Core:
                 return {"ok": False, "error": "Ungueltige Auswahl."}
         slot["event"].set()
         return {"ok": True}
+
+    def estimate_conversation(self, selected):
+        """Laenge der Gespraechs-Clips nach den Jump-Cuts fuer die aktuelle (unfertige) Auswahl."""
+        slot = self._conv_review
+        estimate = slot["tools"].get("estimate") if slot else None
+        if estimate is None:
+            return {"ok": False, "error": "Keine Auswahl offen."}
+        try:
+            selection = {int(k): [int(i) for i in v] for k, v in (selected or {}).items()}
+        except (TypeError, ValueError):
+            return {"ok": False, "error": "Ungueltige Auswahl."}
+        return {"ok": True, **estimate(selection)}
+
+    def conversation_audio_snippet(self, start: float, end: float):
+        """Pfad zu einem kurzen WAV-Ausschnitt (Vorhoeren im Auswahl-Dialog) oder None.
+        Nur fuer das Video, dessen Auswahl gerade offen ist."""
+        slot = self._conv_review
+        video_path = slot["tools"].get("video_path") if slot else None
+        if not video_path or not os.path.isfile(video_path):
+            return None
+        start = max(0.0, float(start))
+        duration = min(MAX_SNIPPET_SEC, max(0.5, float(end) - start))
+        key = hashlib.sha1(f"{video_path}|{os.path.getmtime(video_path)}|{start:.2f}|{duration:.2f}".encode()).hexdigest()
+        SNIPPET_DIR.mkdir(parents=True, exist_ok=True)
+        out = SNIPPET_DIR / f"{key}.wav"
+        if out.is_file() and out.stat().st_size > 0:
+            return out
+
+        streams = count_audio_streams(video_path)
+        cmd = ["ffmpeg", "-v", "error", "-y", "-ss", f"{start:.2f}", "-t", f"{duration:.2f}", "-i", video_path]
+        if streams > 1:  # Spiel- und Mikrofon-Spur zusammen abspielen
+            pads = "".join(f"[0:a:{i}]" for i in range(streams))
+            cmd += ["-filter_complex", f"{pads}amix=inputs={streams}:duration=longest,volume={streams}[a]", "-map", "[a]"]
+        else:
+            cmd += ["-map", "0:a:0"]
+        tmp = out.with_suffix(f".{threading.get_ident()}.tmp.wav")
+        cmd += ["-vn", "-ac", "1", "-ar", "22050", str(tmp)]
+        try:
+            result = subprocess.run(cmd, capture_output=True, timeout=120)
+        except (OSError, subprocess.SubprocessError):
+            return None
+        if result.returncode != 0 or not tmp.is_file() or tmp.stat().st_size == 0:
+            tmp.unlink(missing_ok=True)
+            return None
+        os.replace(tmp, out)
+        return out
 
     def _dm_for(self, game_name: str) -> DatasetManager:
         if game_name not in self._dataset_managers:
@@ -469,13 +610,17 @@ class Core:
             "settingsSchema": self._settings_schema(),
             "conversationReview": self._conv_review["items"] if self._conv_review else None,
             "busy": self.cancel_event is not None,
+            "canReexport": bool(self.last_export and self.last_export["game"] == self.current_game),
         }
 
     def _settings_schema(self):
         return [
             {"attr": a, "label": l, "type": t, "desc": d, "value": getattr(self.cfg, a),
              "options": CHOICE_OPTIONS.get(a), "global": a in GLOBAL_SETTINGS,
-             "group": "ml" if a.startswith("ml_") else "cutter"}
+             "group": ("ml" if a.startswith("ml_")
+                       else "conversation" if a.startswith("conversation_") or a == "enable_conversation_mode"
+                       else "ai" if (a.startswith(("yolo_", "llm_", "ollama_", "whisper_")) or a in AI_SETTINGS)
+                       else "cutter")}
             for (a, l, t, d) in SETTINGS_SCHEMA
         ]
 
@@ -1586,7 +1731,7 @@ class Core:
                 "eventClasses": self._event_classes() if self.current_game else []}
 
     def export_fcpxml(self, video_paths: list, timeline_name: str = "", timeline_names=None, event_classes=None,
-                      combine: bool = False):
+                      combine: bool = False, force_review: bool = False):
         if not video_paths:
             return {"ok": False, "error": "Keine Videos ausgewaehlt."}
         if (err := self._require_model()):
@@ -1607,69 +1752,99 @@ class Core:
         self.cancel_event = threading.Event()
         threading.Thread(
             target=self._fcpxml_worker,
-            args=(list(video_paths), self.cancel_event, stems, event_classes, combine),
+            args=(list(video_paths), self.cancel_event, stems, event_classes, combine, force_review),
             daemon=True,
         ).start()
         return {"ok": True}
 
-    def _fcpxml_worker(self, video_paths, cancel_event, stems=None, event_classes=None, combine=False):
+    def reexport_last(self):
+        """Wiederholt den letzten FCPXML-Export (gleiche Videos/Namen/Events) mit geoeffnetem Auswahl-Dialog.
+        Transkript, YOLO-Treffer und LLM-Bewertung kommen aus den Caches - das geht ohne neue Analyse."""
+        last = self.last_export
+        if not last:
+            return {"ok": False, "error": "Es gibt noch keinen Export mit Gespraechsmodus, den man bearbeiten koennte."}
+        if (err := self._require_model()):
+            return err
+        if self.cancel_event is not None:
+            return {"ok": False, "error": "Es laeuft bereits ein Vorgang."}
+        if last["game"] != self.current_game:
+            return {"ok": False, "error": f"Der letzte Export gehoerte zu '{last['game']}'. Bitte dieses Spiel auswaehlen."}
+        missing = [v for v in last["videos"] if not os.path.isfile(v)]
+        if missing:
+            return {"ok": False, "error": f"Video nicht mehr gefunden: {missing[0]}"}
+        self.cancel_event = threading.Event()
+        threading.Thread(
+            target=self._fcpxml_worker,
+            args=(list(last["videos"]), self.cancel_event, last["stems"], last["event_classes"], last["combine"], True),
+            daemon=True,
+        ).start()
+        return {"ok": True}
+
+    def _fcpxml_worker(self, video_paths, cancel_event, stems=None, event_classes=None, combine=False,
+                       force_review=False):
         real_stdout = sys.stdout
         sys.stdout = _LogStream(self)
         self._push("busy", True)
         try:
             os.makedirs(OUTPUT_DIR, exist_ok=True)
             self._sync_model_path()
+            # Fuer "Auswahl bearbeiten": Dialog immer zeigen, auch wenn "gespeicherte Auswahl automatisch nutzen" an ist
+            cfg = (dataclasses.replace(self.cfg, conversation_auto_reuse=False, conversation_review=True)
+                   if force_review else self.cfg)
             if combine:
-                stems = stems or [build_combined_stem(video_paths, "", self.cfg.export_name_prefix)]
+                stems = stems or [build_combined_stem(video_paths, "", cfg.export_name_prefix)]
             else:
-                stems = stems or build_timeline_stems(video_paths, "", self.cfg.export_name_prefix)
+                stems = stems or build_timeline_stems(video_paths, "", cfg.export_name_prefix)
             written: list[str] = []
             total = len(video_paths)
             total_clips = 0
             total_top = 0
             sources: list[dict] = []
+            game_context = self._dm().game.llm_context
+            progress_cb = lambda phase, pct: self._push("progress", {"phase": phase, "percent": pct})
 
-            for idx, video in enumerate(video_paths, start=1):
-                if cancel_event.is_set():
-                    raise RuntimeError("Vorgang abgebrochen.")
-
+            def analyze(i, video, release, cancel):
                 self._push("status", f"FCPXML-Export: {os.path.basename(video)}")
-                progress_cb = lambda phase, pct: self._push("progress", {"phase": phase, "percent": pct})
-                game_context = self._dm().game.llm_context
-
+                review = self._conversation_review_for(cancel, i, total, release)
                 if combine:
-                    sources.append(analyze_fcpxml_source(
-                        video, self.cfg, progress_cb, cancel_event, self.current_game, game_context,
+                    return analyze_fcpxml_source(
+                        video, cfg, progress_cb, cancel, self.current_game, game_context,
                         analysis_event_classes=event_classes,
                         clip_label_prefix=f"{os.path.splitext(os.path.basename(video))[0]} - ",
-                        conversation_review=self._conversation_review_for(cancel_event),
-                    ))
-                    self._push("overallProgress", {"idx": idx, "total": total})
-                    continue
-
-                output_path = os.path.join(OUTPUT_DIR, f"{stems[idx - 1]}.fcpxml")
-                result = export_fcpxml_timeline(
+                        conversation_review=review,
+                    )
+                return export_fcpxml_timeline(
                     video_path=video,
-                    output_path=output_path,
-                    cfg=self.cfg,
+                    output_path=os.path.join(OUTPUT_DIR, f"{stems[i]}.fcpxml"),
+                    cfg=cfg,
                     progress_callback=progress_cb,
-                    cancel_event=cancel_event,
+                    cancel_event=cancel,
                     game_name=self.current_game,
                     game_context=game_context,
                     analysis_event_classes=event_classes,
-                    conversation_review=self._conversation_review_for(cancel_event),
+                    conversation_review=review,
                 )
-                total_clips += result["clip_count"]
-                total_top += len(result["top_clip_indices"])
-                if result["clip_count"]:
-                    written.append(stems[idx - 1])
-                self._push("overallProgress", {"idx": idx, "total": total})
+
+            for idx, outcome in self._pipelined_results(video_paths, analyze, cancel_event):
+                if combine:
+                    sources.append(outcome)
+                else:
+                    total_clips += outcome["clip_count"]
+                    total_top += len(outcome["top_clip_indices"])
+                    if outcome["clip_count"]:
+                        written.append(stems[idx])
+                self._push("overallProgress", {"idx": idx + 1, "total": total})
 
             if combine:
                 result = write_combined_fcpxml_timeline(sources, os.path.join(OUTPUT_DIR, f"{stems[0]}.fcpxml"))
                 total_clips, total_top = result["clip_count"], result["top_marker_count"]
                 if total_clips:
                     written.append(stems[0])
+
+            if cfg.enable_conversation_mode:
+                self.last_export = {"videos": list(video_paths), "stems": list(stems), "event_classes": event_classes,
+                                    "combine": combine, "game": self.current_game}
+                self._push("lastExport", {"available": True})
 
             self._push("status", "FCPXML-Export fertig")
             timelines = 1 if combine else total
@@ -1681,7 +1856,8 @@ class Core:
                 ),
             })
         except Exception as e:
-            self._push("cancelled" if cancel_event.is_set() else "error", str(e))
+            # Abbruch ueber den Dialog-Knopf ist kein Fehler
+            self._push("cancelled" if cancel_event.is_set() or "abgebrochen" in str(e) else "error", str(e))
         finally:
             sys.stdout = real_stdout
             self.cancel_event = None
@@ -2096,6 +2272,28 @@ def api_export_fcpxml():
 def api_conversation_review():
     data = request.get_json(force=True)
     return jsonify(core.submit_conversation_review(data.get("selected"), bool(data.get("cancel", False))))
+
+
+@app.route("/api/conversation_estimate", methods=["POST"])
+def api_conversation_estimate():
+    return jsonify(core.estimate_conversation(request.get_json(force=True).get("selected")))
+
+
+@app.route("/api/conversation_audio")
+def api_conversation_audio():
+    try:
+        start, end = float(request.args.get("start", "")), float(request.args.get("end", ""))
+    except ValueError:
+        abort(400)
+    path = core.conversation_audio_snippet(start, end)
+    if path is None:
+        abort(404)
+    return send_file(path, mimetype="audio/wav", conditional=True)
+
+
+@app.route("/api/reexport_last", methods=["POST"])
+def api_reexport_last():
+    return jsonify(core.reexport_last())
 
 
 @app.route("/api/training_overview")

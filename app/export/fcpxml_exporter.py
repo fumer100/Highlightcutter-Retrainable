@@ -15,6 +15,9 @@ from fractions import Fraction
 from pathlib import Path
 from xml.sax.saxutils import escape
 
+# escape() ersetzt sonst keine Anfuehrungszeichen - in Attributwerten (Titel vom LLM!) braeche das das XML
+_QUOTE_ENTITY = {'"': "&quot;"}
+
 
 def _rational_time(seconds: float, fps: Fraction) -> str:
     """Rundet auf den naechsten Frame und gibt die Zeit als exaktes Rational
@@ -136,19 +139,25 @@ def build_fcpxml_combined(
         offset = _frames_time(clip_offset_frames, fps)
         start = _frames_time(start_frames, fps)
         clip_dur = _frames_time(dur_frames, fps)
-        name = escape(clip.get("label", f"Clip {idx + 1}"))
+        name = escape(clip.get("label", f"Clip {idx + 1}"), _QUOTE_ENTITY)
 
+        markers = []
+        if clip.get("topic_marker"):
+            # Themen-Titel (Gespraechsmodus) am Clip-Anfang, damit man in Resolve sofort sieht, worum es geht
+            markers.append((start_frames, clip["topic_marker"]))
         if is_top:
-            marker_start = _frames_time(start_frames + dur_frames // 2, fps)
-            marker_label = escape(clip.get("marker_label", "Top Highlight"))
+            markers.append((start_frames + dur_frames // 2, clip.get("marker_label", "Top Highlight")))
+
+        if markers:
             lines.append(
                 f'            <asset-clip ref="{asset_id}" name="{name}" offset="{offset}" '
                 f'start="{start}" duration="{clip_dur}">'
             )
-            lines.append(
-                f'              <marker start="{marker_start}" duration="{frame_duration}" '
-                f'value="{marker_label}" completed="0"/>'
-            )
+            for marker_frames, marker_text in markers:
+                lines.append(
+                    f'              <marker start="{_frames_time(marker_frames, fps)}" duration="{frame_duration}" '
+                    f'value="{escape(marker_text, _QUOTE_ENTITY)}" completed="0"/>'
+                )
             lines.append("            </asset-clip>")
         else:
             lines.append(

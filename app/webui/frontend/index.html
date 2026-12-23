@@ -55,10 +55,12 @@
       <button id="convSavedBtn" class="btn btn-outline hidden" title="Deine zuletzt bestätigte Auswahl für dieses Video">Gespeicherte Auswahl</button>
       <button id="convAllBtn" class="btn btn-outline">Alle</button>
       <button id="convNoneBtn" class="btn btn-outline">Keine</button>
+      <button id="convUndoBtn" class="btn btn-outline" title="Letzte Änderung rückgängig (Strg+Z)" disabled>↶ Rückgängig</button>
       <span class="modal-spacer"></span>
       <span id="convSummary" class="conv-summary"></span>
     </div>
     <div class="conv-toolbar conv-view">
+      <input type="search" id="convSearch" class="conv-search" placeholder="🔍 Im Text suchen ( / )" autocomplete="off" spellcheck="false">
       <label>Sortierung
         <select id="convSort">
           <option value="time">Zeit im Video</option>
@@ -68,10 +70,14 @@
       <label class="conv-hide-low"><input type="checkbox" id="convHideLow"> <span id="convHideLowText">Themen unter der Vorschlags-Schwelle ausblenden</span></label>
       <span id="convHiddenInfo" class="conv-summary"></span>
     </div>
-    <div id="convTopicList" class="conv-topic-list"></div>
+    <div id="convTopicList" class="conv-topic-list" tabindex="-1"></div>
+    <div class="conv-keys">
+      ↑↓ navigieren · Leertaste an/abhaken · → ← auf-/zuklappen · P vorhören · Shift+Klick = Bereich · Strg+Z rückgängig · Strg+Enter bestätigen
+    </div>
     <div class="modal-actions">
       <button id="convCancelBtn" class="btn btn-outline" title="Bricht den gesamten Vorgang ab">Abbrechen</button>
       <span class="modal-spacer"></span>
+      <span id="convEstimate" class="conv-summary"></span>
       <button id="convConfirmBtn" class="btn btn-primary">Weiter mit Auswahl</button>
     </div>
   </div>
@@ -116,12 +122,25 @@
       </div>
       <div id="settingsBody" class="settings-body">
         <div class="settings-column">
-          <h3 class="settings-column-title">🧠 ML-Einstellungen</h3>
-          <div id="settingsListMl" class="settings-list"></div>
-        </div>
-        <div class="settings-column">
           <h3 class="settings-column-title">✂️ Cutter-Einstellungen</h3>
           <div id="settingsListCutter" class="settings-list"></div>
+        </div>
+        <div class="settings-column settings-stack">
+          <div>
+            <h3 class="settings-column-title">🎯 YOLO · LLM · Whisper</h3>
+            <div id="settingsListAi" class="settings-list"></div>
+          </div>
+          <div class="conv-settings-column">
+            <h3 class="settings-column-title">💬 Gesprächsmodus (Beta)</h3>
+            <div id="settingsListConv" class="settings-list"></div>
+          </div>
+        </div>
+        <div class="settings-column ml-settings-section collapsed" id="mlSettingsSection">
+          <h3 class="settings-column-title collapsible-title" id="mlSettingsToggle" tabindex="0" role="button">
+            <span>🧠 ML-Einstellungen <small>(Training, Review, Daten sammeln – selten nötig)</small></span>
+            <span class="chevron">▾</span>
+          </h3>
+          <div id="settingsListMl" class="settings-list"></div>
         </div>
       </div>
       <div class="panel-actions">
@@ -154,6 +173,7 @@
       </span>
       <button id="mlPipelineFcpxmlBtn" class="btn btn-success">🚀 ML Pipeline + FCPXML (ohne Schneiden)</button>
       <button id="exportFcpxmlBtn" class="btn btn-outline">🎬 FCPXML-Timeline exportieren</button>
+      <button id="reexportBtn" class="btn btn-outline hidden" title="Öffnet die Gesprächs-Auswahl des letzten Exports erneut und schreibt die Timeline neu. Transkript, YOLO-Treffer und LLM-Bewertung kommen aus dem Cache - es wird nichts neu analysiert.">✏️ Gesprächs-Auswahl bearbeiten</button>
       <button id="testModelBtn" class="btn btn-outline">🔍 Modell testen</button>
       <button id="trainBtn" class="btn btn-info">🧠 Train Model</button>
       <button id="cancelBtn" class="btn btn-danger" disabled>■ Abbrechen</button>

@@ -75,6 +75,7 @@ from app.scoring.conversation_segmenter import (
     apply_selection,
     build_conversation_blocks,
     build_review_items,
+    estimate_selection,
     format_conversation_log,
     group_events,
     load_saved_selection,
@@ -773,7 +774,12 @@ def merge_segment_records(records: list[dict], merge_gap_sec: float) -> list[dic
                 last["kinds"] = last["kinds"] | rec["kinds"]
                 # Action-Score hat Vorrang, der Gespraechs-Score bleibt separat erhalten
                 last["score_info"] = last["score_info"] or rec["score_info"]
-                last["conv_info"] = last["conv_info"] or rec["conv_info"]
+                if last["conv_info"] and rec["conv_info"]:
+                    # beide Themen bleiben in der Titel-Liste erhalten (kein gemeinsames dict veraendern)
+                    last["conv_info"] = {**last["conv_info"],
+                                         "titles": last["conv_info"].get("titles", []) + rec["conv_info"].get("titles", [])}
+                else:
+                    last["conv_info"] = last["conv_info"] or rec["conv_info"]
                 continue
         merged.append({**rec, "kinds": set(rec["kinds"])})
     return merged
@@ -1113,6 +1119,57 @@ def cut_and_concat(
 
 
 # ----------------------------------------------------------------------
+# Log-Erfassung pro Analyse (thread-sicher: Analysen mehrerer Videos duerfen ueberlappen, z.B. waehrend
+# der Nutzer im Auswahl-Dialog sitzt - ihre Logs duerfen sich nicht vermischen)
+# ----------------------------------------------------------------------
+
+_log_local = threading.local()
+_log_lock = threading.Lock()
+_log_users = 0
+
+
+class _ThreadLogRouter:
+    """stdout-Ersatz: reicht alles an das vorherige stdout weiter und schreibt es zusaetzlich in den
+    Log-Puffer des aktuellen Threads (falls dieser Thread gerade eine Analyse erfasst)."""
+
+    def __init__(self, target):
+        self.target = target
+
+    def write(self, msg):
+        if self.target is not None:
+            self.target.write(msg)
+        buffer = getattr(_log_local, "buffer", None)
+        if buffer is not None:
+            buffer.write(msg)
+        return len(msg)
+
+    def flush(self):
+        if self.target is not None:
+            self.target.flush()
+
+    def __getattr__(self, name):
+        return getattr(self.target, name)
+
+
+def _begin_log_capture(buffer) -> None:
+    global _log_users
+    _log_local.buffer = buffer
+    with _log_lock:
+        if not isinstance(sys.stdout, _ThreadLogRouter):
+            sys.stdout = _ThreadLogRouter(sys.stdout)
+        _log_users += 1
+
+
+def _end_log_capture() -> None:
+    global _log_users
+    _log_local.buffer = None
+    with _log_lock:
+        _log_users = max(0, _log_users - 1)
+        if _log_users == 0 and isinstance(sys.stdout, _ThreadLogRouter):
+            sys.stdout = sys.stdout.target
+
+
+# ----------------------------------------------------------------------
 # Hauptablauf
 # ----------------------------------------------------------------------
 
@@ -1128,32 +1185,20 @@ def _analyze_segments(video_path: str, cfg: Config, progress_callback=None, canc
     analysis_event_classes: nur diese YOLO-Klassen zaehlen als Trigger/Luecken-Anker der Analyse
     (None = alle). "yolo_event_times" im Ergebnis bleibt davon unberuehrt und enthaelt immer alle Events.
 
-    conversation_review: optional, nur Gespraechsmodus. Callable(items: dict) -> {Themen-Index: [Satz-Indizes]}
-    (oder None = abgebrochen); blockiert, bis der Nutzer Themen/Saetze gewaehlt hat. Ohne Callback (oder mit
-    cfg.conversation_review=False) gilt automatisch der LLM-Vorschlag.
+    conversation_review: optional, nur Gespraechsmodus. Callable(items: dict, tools: dict) ->
+    {Themen-Index: [Satz-Indizes]} (oder None = abgebrochen); blockiert, bis der Nutzer Themen/Saetze gewaehlt hat.
+    tools = {"video_path": str, "estimate": Callable(selection) -> {"seconds", "clips"}} (Vorhoeren/Live-Laenge).
+    Ohne Callback (oder mit cfg.conversation_review=False) gilt automatisch der LLM-Vorschlag.
     Gibt ein dict zurueck: yolo_event_times, all_segments, intro_metadata,
     timeline_rows, final_timeline_rows, log_text.
     """
-    import io, sys
+    import io
 
     log_buffer = io.StringIO()
-    original_stdout = sys.stdout
-
-    class Tee:
-        def write(self, msg):
-            if original_stdout is not None:
-                original_stdout.write(msg)
-            log_buffer.write(msg)
-        def flush(self):
-            if original_stdout is not None:
-                original_stdout.flush()
-
-    # Tee nur aktivieren wenn stdout nicht schon von aussen ersetzt wurde
-    # (z.B. durch den QueueWriter der GUI), damit kein NoneType-Fehler entsteht
-    gui_already_capturing = not isinstance(sys.stdout, io.TextIOBase.__class__) and hasattr(sys.stdout, 'log_queue')
+    # Log-Erfassung nur, wenn stdout nicht schon von aussen ersetzt wurde (z.B. durch den QueueWriter der GUI)
+    gui_already_capturing = hasattr(sys.stdout, 'log_queue')
     if not gui_already_capturing:
-        sys.stdout = Tee()
-
+        _begin_log_capture(log_buffer)
     timeline_rows = []
     final_timeline_rows = []
     empty_result = {
@@ -1258,6 +1303,7 @@ def _analyze_segments(video_path: str, cfg: Config, progress_callback=None, canc
                 scored_blocks, conversation_rows = score_conversation_blocks(
                     build_conversation_blocks(transcript_segments, cfg),
                     rms, times, cfg, game_name=game_name, game_context=game_context, video_path=video_path,
+                    progress_callback=progress_callback,
                 )
                 empty_result["conversation_rows"] = conversation_rows
 
@@ -1273,9 +1319,14 @@ def _analyze_segments(video_path: str, cfg: Config, progress_callback=None, canc
                             {t: names for t, names in detections.items() if t in trigger_times},
                             cfg.ml_event_group_gap_sec,
                         )
+                        tools = {
+                            "video_path": video_path,
+                            "estimate": lambda sel: estimate_selection(
+                                scored_blocks, sel, rms, times, trigger_times, cfg, duration),
+                        }
                         selection = conversation_review(build_review_items(
                             scored_blocks, os.path.basename(video_path), review_events, merged_windows,
-                            saved=saved, threshold=cfg.conversation_interest_threshold))
+                            saved=saved, threshold=cfg.conversation_interest_threshold), tools)
                         if selection is None or (cancel_event is not None and cancel_event.is_set()):
                             raise RuntimeError("Vorgang abgebrochen.")
                         save_selection(video_path, scored_blocks, selection)
@@ -1332,8 +1383,10 @@ def _analyze_segments(video_path: str, cfg: Config, progress_callback=None, canc
                            f"Teil {span_idx}/{len(spans)} (Jump-Cuts auf Sprechpausen) || "
                            f"LLM-Score: {block['score']:.0f} (Humor {block['humor_score']:.0f}, "
                            f"Interesse {block['interest_score']:.0f}) - {block['reason']}")
+                # Den Themen-Titel traegt nur das ERSTE Stueck des Themas (ein Marker je Thema in der Timeline)
+                record_conv = {**conv_info, "titles": [block["title"]] if span_idx == 1 else []}
                 records.append({"seg": seg, "origin": origin, "score_info": None,
-                                "kinds": {"conversation"}, "conv_info": conv_info})
+                                "kinds": {"conversation"}, "conv_info": record_conv})
 
         records = merge_segment_records(records, cfg.merge_gap_sec)
 
@@ -1473,6 +1526,7 @@ def _analyze_segments(video_path: str, cfg: Config, progress_callback=None, canc
                     # Gespraechsmodus (nur gefuellt wenn der Clip aus einem Gespraechs-Block stammt)
                     "conversation_score": conv_info["worthiness_score"] if conv_info else None,
                     "conversation_reason": conv_info["reason"] if conv_info else None,
+                    "conversation_titles": conv_info.get("titles", []) if conv_info else [],
 
                     "origin": origin,
                 }
@@ -1491,7 +1545,7 @@ def _analyze_segments(video_path: str, cfg: Config, progress_callback=None, canc
         }
     finally:
         if not gui_already_capturing:
-            sys.stdout = original_stdout
+            _end_log_capture()
 
 
 def _write_conversation_log(output_path: str, conversation_rows: list) -> None:
@@ -1696,12 +1750,19 @@ def analyze_fcpxml_source(
 
     for i, (s, e) in enumerate(analysis["all_segments"]):
         meta = intro_metadata[i]
-        source["clips"].append({
+        titles = meta.get("conversation_titles") or []
+        label = f"{clip_label_prefix}Clip {i + 1:03d}"
+        if titles:
+            label += f" - {titles[0]}"
+        clip = {
             "start": s,
             "end": e,
-            "label": f"{clip_label_prefix}Clip {i + 1:03d}",
+            "label": label,
             "marker_label": f"Top Highlight (Score {_rank_value(meta):.0f})",
-        })
+        }
+        if titles:
+            clip["topic_marker"] = " | ".join(titles)
+        source["clips"].append(clip)
 
     source["fps_num"], source["fps_den"] = get_video_fps(video_path)
     source["width"], source["height"] = get_video_resolution(video_path)
