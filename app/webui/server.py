@@ -49,6 +49,9 @@ from app.core.adaptive_thresholds import resolve_ml_params
 from app.core.fast_scan import collect_events
 from app.export.naming import build_combined_stem, build_timeline_stems, resolve_stems
 from app.export.combine import find_format_mismatch, format_label
+from app.synthetic.workflow import (
+    build_synthetic_dataset, extract_backgrounds, import_assets, synthetic_status, validate_assets,
+)
 from app.scoring.transcriber import count_audio_streams
 from app.core.model_tester import test_model_on_video
 from app.dataset.dataset_manager import DatasetManager
@@ -588,7 +591,7 @@ class Core:
 
     def get_state(self):
         classes, model_path, review_count = [], "", 0
-        has_model, dataset_stats = True, {}
+        has_model, dataset_stats, synthetic = True, {}, {"ready": False}
         if self.current_game:
             dm = self._dm()
             classes = dm.game.classes
@@ -596,6 +599,7 @@ class Core:
             review_count = self._review_count()
             has_model = dm.game.model_path.is_file()
             dataset_stats = dm.labeled_stats()
+            synthetic = synthetic_status(dm.dataset, classes)
 
         return {
             "games": list(GAMES.keys()),
@@ -604,6 +608,7 @@ class Core:
             "modelPath": model_path,
             "hasModel": has_model,
             "datasetStats": dataset_stats,
+            "synthetic": synthetic,
             "firstModelMinLabeled": FIRST_MODEL_MIN_LABELED,
             "reviewCount": review_count,
             "settingsCustomized": bool(self.current_game and get_game_settings(self.current_game)),
@@ -761,6 +766,8 @@ class Core:
             filetypes = [("YOLO-Modell", "*.pt")]
         elif filter_str.startswith("JSON"):
             filetypes = [("JSON", "*.json")]
+        elif filter_str.startswith("PNG"):
+            filetypes = [("Bilder", "*.png *.webp")]
         try:
             if multiple:
                 paths = filedialog.askopenfilenames(title=title, filetypes=filetypes, parent=root)
@@ -806,16 +813,21 @@ class Core:
     # Neues Spiel anlegen
     # ------------------------------------------------------------
 
-    def add_game(self, name: str, model_source_path: str, classes: list, video_paths: list | None = None):
+    def add_game(self, name: str, model_source_path: str, classes: list, video_paths: list | None = None,
+                 synthetic_assets: dict | None = None):
         """
         Legt ein Spiel an. Pflicht: ENTWEDER ein vorhandenes YOLO-Modell (.pt) ODER
         mindestens ein Video. Bei Video werden ca. 100 Frames in die Review Queue
         gelegt, die der Nutzer labelt; damit wird anschliessend das erste Modell trainiert.
+
+        synthetic_assets (Beta, nur mit Video): {Klasse: [PNG-Pfade]} - daraus laesst sich spaeter synthetisches
+        Trainingsmaterial erzeugen (Hintergruende kommen aus den Videos).
         """
         name = (name or "").strip()
         classes = [c.strip() for c in (classes or []) if c and c.strip()]
         model_source_path = (model_source_path or "").strip()
         video_paths = [v for v in (video_paths or []) if v]
+        synthetic_assets = {k: v for k, v in (synthetic_assets or {}).items() if v}
 
         if not name:
             return {"ok": False, "error": "Bitte einen Spielnamen eingeben."}
@@ -836,6 +848,15 @@ class Core:
             return {"ok": False, "error": "Doppelte Klassennamen gefunden."}
         if video_paths and self.cancel_event is not None:
             return {"ok": False, "error": "Es laeuft bereits ein Vorgang."}
+        if synthetic_assets and not video_paths:
+            return {"ok": False, "error": "Synthetische Beispiele (Beta) brauchen Video(s) als Hintergrund-Quelle."}
+        unknown_assets = [c for c in synthetic_assets if c not in classes]
+        if unknown_assets:
+            return {"ok": False, "error": f"Beispiel-PNGs fuer unbekannte Klasse '{unknown_assets[0]}'."}
+        try:
+            validate_assets(synthetic_assets, classes)
+        except ValueError as e:
+            return {"ok": False, "error": str(e)}
 
         try:
             model_dst = PROJECT_ROOT / "models" / name / "current.pt"
@@ -860,6 +881,8 @@ class Core:
 
             reload_games()
             DatasetManager(name)  # legt Ordnerstruktur (images/labels/train/val) sofort an
+            if synthetic_assets:
+                import_assets(GAMES[name].dataset_path, synthetic_assets, classes)
         except (GamesConfigError, OSError, ValueError) as e:
             return {"ok": False, "error": str(e)}
 
@@ -868,7 +891,9 @@ class Core:
         if video_paths:
             self.cancel_event = threading.Event()
             threading.Thread(
-                target=self._bootstrap_worker, args=(name, video_paths, self.cancel_event), daemon=True
+                target=self._bootstrap_worker,
+                args=(name, video_paths, self.cancel_event, bool(synthetic_assets)),
+                daemon=True,
             ).start()
         return {"ok": True, "state": self.get_state(), "bootstrap": bool(video_paths)}
 
@@ -1170,7 +1195,7 @@ class Core:
             self.cancel_event = None
             self._push("busy", False)
 
-    def _bootstrap_worker(self, game_name, video_paths, cancel_event):
+    def _bootstrap_worker(self, game_name, video_paths, cancel_event, with_backgrounds: bool = False):
         real_stdout = sys.stdout
         sys.stdout = _LogStream(self)
         self._push("busy", True)
@@ -1185,14 +1210,23 @@ class Core:
                 progress_callback=lambda phase, pct: self._push("progress", {"phase": phase, "percent": pct}),
                 cancel_event=cancel_event,
             )
+            backgrounds = 0
+            if with_backgrounds:
+                self._push("status", "Erstelle Hintergrund-Frames fuer die synthetische Datenerzeugung (Beta) ...")
+                backgrounds = extract_backgrounds(
+                    video_paths, dm.dataset,
+                    progress_callback=lambda phase, pct: self._push("progress", {"phase": phase, "percent": pct}),
+                    cancel_event=cancel_event,
+                )
             self._push("reviewCount", self._review_count())
             self._push("stateChanged")
             self._push("status", "Start-Frames fertig")
+            next_step = ("Als Naechstes: Frames labeln, dann das erste Modell trainieren."
+                         if not with_backgrounds else
+                         f"{backgrounds} Hintergrund-Frames fuer die Synthetik (Beta) sind bereit. Empfohlen: erst 30-100 "
+                         "echte Frames labeln, dann 'Synthetik + Training (Beta)' starten.")
             self._push("done", {
-                "message": (
-                    f"{stats['extracted']} Frames liegen in der Review Queue von '{game_name}'. "
-                    f"Als Naechstes: Frames labeln, dann das erste Modell trainieren."
-                ),
+                "message": f"{stats['extracted']} Frames liegen in der Review Queue von '{game_name}'. {next_step}",
             })
         except Exception as e:
             self._push("cancelled" if cancel_event.is_set() else "error", str(e))
@@ -1496,13 +1530,18 @@ class Core:
             return {"ok": False, "error": "Kein Spiel ausgewaehlt."}
         return {"ok": True, **build_training_overview(self._dm(), FIRST_MODEL_MIN_LABELED)}
 
-    def run_training(self, from_scratch: bool = False):
+    def run_training(self, from_scratch: bool = False, synthetic: bool = False):
         if self.cancel_event is not None:
             return {"ok": False, "error": "Es laeuft bereits ein Vorgang."}
 
         dm = self._dm()
         first_model = not dm.game.model_path.is_file()
-        if first_model:
+        if synthetic:
+            if not synthetic_status(dm.dataset, dm.game.classes)["ready"]:
+                return {"ok": False, "error": (
+                    "Fuer die Synthetik (Beta) fehlen Beispiel-PNGs oder Hintergrund-Frames. "
+                    "Sie lassen sich beim Anlegen eines Spiels mit Video(s) angeben.")}
+        elif first_model:
             stats = dm.labeled_stats()
             if stats["with_boxes"] < FIRST_MODEL_MIN_LABELED or stats["val"] < 1:
                 return {
@@ -1516,30 +1555,48 @@ class Core:
 
         self.cancel_event = threading.Event()
         threading.Thread(
-            target=self._train_worker, args=(self.cancel_event, first_model, bool(from_scratch)), daemon=True,
+            target=self._train_worker,
+            args=(self.cancel_event, first_model, bool(from_scratch), bool(synthetic)),
+            daemon=True,
         ).start()
         return {"ok": True}
 
-    def _train_worker(self, cancel_event, first_model=False, from_scratch: bool = False):
+    def _train_worker(self, cancel_event, first_model=False, from_scratch: bool = False, synthetic: bool = False):
         real_stdout = sys.stdout
         sys.stdout = _LogStream(self)
         self._push("busy", True)
         try:
             dm = self._dm()
             game_name = self.current_game
+            if synthetic:
+                self._push("status", "Erzeuge synthetische Trainingsbilder (Beta) ...")
+                stats = build_synthetic_dataset(
+                    dm.dataset, dm.game.classes, cancel_event=cancel_event,
+                    progress_callback=lambda done, total: self._push(
+                        "progress", {"phase": "Synthetik erzeugen", "percent": 100.0 * done / max(1, total)}),
+                )
+                print(f"[Synthetik] {stats['images']} Bilder erzeugt ({stats['negatives']} ohne Objekt). "
+                      f"Objekte pro Klasse: {stats['objects_per_class']}")
+                if stats["missing_classes"]:
+                    print(f"[Synthetik] Ohne Beispielbild (werden nur aus echten Bildern gelernt): "
+                          f"{', '.join(stats['missing_classes'])}")
             base_weights = PROJECT_ROOT / "yolo26n.pt"
             trainer = Trainer(
                 dm,
                 model_path=str(dm.game.model_path),
                 base_weights=str(base_weights) if base_weights.is_file() else "yolo26n.pt",
+                use_synthetic=synthetic,
             )
             if from_scratch:
                 self._push("status", "Training laeuft (von Grund auf neu, kompletter Datensatz)...")
+            elif synthetic:
+                self._push("status", "Training mit Synthetik + echten Bildern (Beta) laeuft...")
             else:
                 self._push("status", "Erstes Modell wird trainiert..." if first_model else "Training laeuft...")
             # Von Grund auf neu braucht wie das erste Modell mehr Epochen, da nicht von einem
             # bereits eingespielten Checkpoint fein-abgestimmt wird, sondern komplett neu gelernt wird.
-            epochs = 60 if (first_model or from_scratch) else 30
+            # Mit Synthetik sind es ~2000 zusaetzliche Bilder pro Epoche: 30 Epochen reichen (im Test ~17 Min.).
+            epochs = 30 if synthetic else (60 if (first_model or from_scratch) else 30)
             # Datenstand VOR dem Training merken: genau damit wird trainiert
             snapshot = compute_dataset_snapshot(dm)
             trainer.train(epochs=epochs, cancel_event=cancel_event, from_scratch=from_scratch)
@@ -1566,7 +1623,10 @@ class Core:
                     "modelPath": model_path,
                     "versionsDir": str(trainer.version_dir),
                 })
-                self._push("done", {"message": f"Erstes Modell fuer '{game_name}' gespeichert: {model_path}"})
+                self._push("done", {"message": (
+                    f"Erstes Modell fuer '{game_name}' gespeichert: {model_path}"
+                    + (" - Synthetik-Modell (Beta): bitte mit 'Modell testen' pruefen, dann ueber 'Daten sammeln' "
+                       "echte Frames vorlabeln und korrigieren." if synthetic else ""))})
             else:
                 self._push("done", {"message": "Retraining abgeschlossen."})
         except Exception as e:
@@ -2159,6 +2219,7 @@ def api_pick_files():
         "video": ("Videos auswählen", "Videos (*.mp4;*.mkv;*.avi;*.mov)|*.mp4;*.mkv;*.avi;*.mov|Alle Dateien (*.*)|*.*", True),
         "model": ("YOLO-Modell auswählen", "YOLO-Modell (*.pt)|*.pt", False),
         "json": ("Klassen-JSON auswählen", "JSON (*.json)|*.json", False),
+        "png": ("Beispiel-PNGs auswählen", "PNG (*.png;*.webp)|*.png;*.webp", True),
     }
     if kind not in dialogs:
         return jsonify({"ok": False, "error": "Unbekannter Dialog-Typ."})
@@ -2178,6 +2239,7 @@ def api_add_game():
     data = request.get_json(force=True)
     return jsonify(core.add_game(
         data.get("name"), data.get("modelPath"), data.get("classes"), data.get("videoPaths"),
+        data.get("syntheticAssets"),
     ))
 
 
@@ -2304,7 +2366,8 @@ def api_training_overview():
 @app.route("/api/run_training", methods=["POST"])
 def api_run_training():
     data = request.get_json(silent=True) or {}
-    return jsonify(core.run_training(from_scratch=bool(data.get("fromScratch", False))))
+    return jsonify(core.run_training(
+        from_scratch=bool(data.get("fromScratch", False)), synthetic=bool(data.get("synthetic", False))))
 
 
 @app.route("/api/cancel", methods=["POST"])

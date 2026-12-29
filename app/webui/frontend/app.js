@@ -83,6 +83,7 @@ function applyState(s) {
   state.hasModel = s.hasModel !== false;
   state.canReexport = !!s.canReexport;
   state.datasetStats = s.datasetStats || {};
+  state.synthetic = s.synthetic || { ready: false };
   state.firstModelMinLabeled = s.firstModelMinLabeled || 20;
   renderGameDropdown();
   renderSettings(s.settingsSchema);
@@ -139,6 +140,9 @@ function updateActionButtons() {
   });
   document.getElementById("mlCollectFrames").disabled = !!state.busy || !!needsModel;
   document.getElementById("trainBtn").disabled = !!state.busy;
+  const syntheticBtn = document.getElementById("syntheticTrainBtn");
+  syntheticBtn.classList.toggle("hidden", !(state.synthetic && state.synthetic.ready));
+  syntheticBtn.disabled = !!state.busy;
   document.getElementById("cancelBtn").disabled = !state.busy;
 
   ["coopAddPerspectivesBtn", "coopSaveSettingsBtn", "coopExportBtn"].forEach((id) => {
@@ -257,10 +261,14 @@ function bindEvents() {
     const picked = await apiPost("/api/pick_files", { kind: "json" });
     if (!picked.ok || !picked.paths.length) return;
     const res = await apiPost("/api/extract_classes_from_json", { path: picked.paths[0] });
-    if (res.ok) document.getElementById("newGameClasses").value = res.classes.join(", ");
+    if (res.ok && res.classes.length) {
+      document.getElementById("newGameClasses").value = res.classes.join(", ");
+      renderSyntheticRows();
+    }
     else showToast(res.error, "error");
   });
 
+  document.getElementById("newGameClasses").addEventListener("input", renderSyntheticRows);
   document.getElementById("newGameName").addEventListener("input", updateAddGameInfo);
 
   document.getElementById("saveGameBtn").addEventListener("click", async () => {
@@ -268,13 +276,13 @@ function bindEvents() {
     const source = document.querySelector('input[name="gameSource"]:checked').value;
     const modelPath = source === "model" ? document.getElementById("newGameModelPath").value.trim() : "";
     const videoPaths = source === "video" ? state.newGameVideos : [];
-    const classes = document.getElementById("newGameClasses").value
-      .split(",").map((c) => c.trim()).filter(Boolean);
+    const classes = parseClassesInput();
+    const syntheticAssets = source === "video" ? state.newGameAssets : {};
 
     if (source === "model" && !modelPath) { showToast("Bitte ein YOLO-Modell (.pt) auswählen.", "warn"); return; }
     if (source === "video" && !videoPaths.length) { showToast("Bitte mindestens ein Video auswählen.", "warn"); return; }
 
-    const res = await apiPost("/api/add_game", { name, modelPath, videoPaths, classes });
+    const res = await apiPost("/api/add_game", { name, modelPath, videoPaths, classes, syntheticAssets });
     if (res.ok) {
       applyState(res.state);
       closeAddGameModal();
@@ -422,6 +430,7 @@ function bindEvents() {
   });
 
   document.getElementById("trainBtn").addEventListener("click", openTrainOverview);
+  document.getElementById("syntheticTrainBtn").addEventListener("click", startSyntheticTraining);
   document.getElementById("trainOverviewCancelBtn").addEventListener("click", closeTrainOverview);
   document.getElementById("trainOverviewStartBtn").addEventListener("click", async () => {
     const fromScratch = document.getElementById("trainFromScratch").checked;
@@ -610,6 +619,8 @@ function openAddGameModal() {
   document.getElementById("newGameVideoPaths").value = "";
   document.getElementById("newGameClasses").value = "";
   state.newGameVideos = [];
+  state.newGameAssets = {};
+  renderSyntheticRows();
   document.querySelector('input[name="gameSource"][value="model"]').checked = true;
   updateGameSourceRows();
   updateAddGameInfo();
@@ -624,6 +635,48 @@ function updateGameSourceRows() {
   const source = document.querySelector('input[name="gameSource"]:checked').value;
   document.getElementById("sourceModelRow").classList.toggle("hidden", source !== "model");
   document.getElementById("sourceVideoRow").classList.toggle("hidden", source !== "video");
+  document.getElementById("syntheticRow").classList.toggle("hidden", source !== "video");
+}
+
+function parseClassesInput() {
+  return document.getElementById("newGameClasses").value.split(",").map((c) => c.trim()).filter(Boolean);
+}
+
+// Beta: pro Klasse eine Zeile zum Waehlen der Beispiel-PNGs (nur sichtbar, wenn Video-Quelle gewaehlt ist)
+function renderSyntheticRows() {
+  const classes = [...new Set(parseClassesInput())];
+  state.newGameAssets = Object.fromEntries(
+    Object.entries(state.newGameAssets || {}).filter(([cls]) => classes.includes(cls)));
+  const container = document.getElementById("syntheticClassRows");
+  container.innerHTML = "";
+  if (!classes.length) {
+    container.textContent = "Erst Klassen eingeben, dann erscheinen hier die Zeilen.";
+    return;
+  }
+  classes.forEach((cls) => {
+    const row = document.createElement("div");
+    row.className = "synthetic-row";
+    const name = document.createElement("span");
+    name.className = "synthetic-class";
+    name.textContent = cls;
+    name.title = cls;
+    const btn = document.createElement("button");
+    btn.className = "btn btn-outline";
+    btn.textContent = "PNGs wählen...";
+    const count = document.createElement("span");
+    count.className = "synthetic-count";
+    const update = () => {
+      const n = (state.newGameAssets[cls] || []).length;
+      count.textContent = n ? `${n} Bild${n === 1 ? "" : "er"}` : "kein Beispiel";
+    };
+    btn.addEventListener("click", async () => {
+      const res = await apiPost("/api/pick_files", { kind: "png" });
+      if (res.ok && res.paths.length) { state.newGameAssets[cls] = res.paths; update(); }
+    });
+    update();
+    row.append(name, btn, count);
+    container.appendChild(row);
+  });
 }
 
 async function openTrainOverview() {
@@ -728,6 +781,27 @@ function onFirstModelReady({ game, modelPath, versionsDir }) {
     `Ab jetzt läuft alles wie gewohnt: Video auswählen, ML Pipeline + FCPXML starten, ` +
     `Review Queue labeln und bei Bedarf neu trainieren.`;
   document.getElementById("firstModelModal").classList.remove("hidden");
+}
+
+async function startSyntheticTraining() {
+  if (state.busy) return;
+  const syn = state.synthetic || {};
+  const real = (state.datasetStats || {}).with_boxes ?? 0;
+  const missing = (syn.missingClasses || []).length
+    ? `\nOhne Beispielbild (nur aus echten Bildern): ${syn.missingClasses.join(", ")}.` : "";
+  const advice = real < 30
+    ? `\n\nACHTUNG: Du hast erst ${real} echte gelabelte Bilder. Im Test war ein reines Synthetik-Modell schwach ` +
+      `(ca. 0,3 mAP50, bei Kill/Hitmarker fast blind). Besser zuerst 30-100 echte Frames labeln.`
+    : `\n\nEchte gelabelte Bilder: ${real} (werden zusammen mit der Synthetik trainiert).`;
+  const ok = window.confirm(
+    `🧪 Synthetik + Training (BETA) für '${state.currentGame}'\n\n` +
+    `Beispielbilder: ${syn.assetImages} (${syn.assetClasses} von ${syn.totalClasses} Klassen), ` +
+    `Hintergrund-Frames: ${syn.backgrounds}.${missing}` +
+    `\nEs werden ca. 2000 Bilder erzeugt und 30 Epochen trainiert (je nach GPU ca. 15-20 Minuten).${advice}\n\nStarten?`);
+  if (!ok) return;
+  setBusy(true);
+  const res = await apiPost("/api/run_training", { synthetic: true });
+  if (!res.ok) { setBusy(false); showToast(res.error, "error"); }
 }
 
 function updateAddGameInfo() {

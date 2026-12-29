@@ -23,10 +23,15 @@ class Trainer:
         self,
         dataset_manager: DatasetManager,
         model_path: str,
-        base_weights: str = "yolo26n.pt"
+        base_weights: str = "yolo26n.pt",
+        use_synthetic: bool = False,
     ):
 
         self.dm = dataset_manager
+
+        # Beta: synthetische Bilder (datasets/<Spiel>/synthetic) ZUSAETZLICH zu den echten Bildern trainieren.
+        # Aus = bisheriges Verhalten, nur der echte Datensatz.
+        self.use_synthetic = use_synthetic
 
         self.model_path = Path(model_path)
 
@@ -101,6 +106,12 @@ class Trainer:
         if not best_model.exists():
             return {"accepted": False, "reason": "best.pt wurde nicht erzeugt.", "eval_set": None}
 
+        if self.use_synthetic and self._real_eval_image_count() == 0:
+            msg = ("Noch kein echtes Pruefset (keine echten val-/Golden-Bilder) - das Modell kann nicht an echten "
+                   "Bildern bewertet werden und wird uebernommen. Mit dem Modell-Test pruefen und echte Bilder labeln.")
+            print(f"[Bewertung] {msg}")
+            return {"accepted": True, "reason": msg, "eval_set": None}
+
         eval_set, images_dir, labels_dir = evaluation.choose_eval_set(self.dm)
         image_count = len(list(images_dir.glob("*.jpg")))
         print(f"[Bewertung] Pruefset: {eval_set} ({image_count} Bilder)"
@@ -146,6 +157,9 @@ class Trainer:
     # DATASET YAML
     # -------------------------
 
+    def _real_eval_image_count(self) -> int:
+        return len(list(self.dm.golden_images.glob("*.jpg"))) + len(list(self.dm.val_images.glob("*.jpg")))
+
     def _create_dataset_yaml(self):
 
         dataset_root = self.dm.dataset
@@ -154,10 +168,25 @@ class Trainer:
 
         classes = self.dm.game.classes
 
+        train_dirs = ["images/train"]
+        val_dir = "images/val"
+        if self.use_synthetic:
+            synthetic_train = dataset_root / "synthetic" / "images" / "train"
+            if not any(synthetic_train.glob("*.jpg")):
+                raise RuntimeError("Es wurden noch keine synthetischen Bilder erzeugt.")
+            if any(self.dm.train_images.glob("*.jpg")):
+                train_dirs.append("synthetic/images/train")
+            else:
+                train_dirs = ["synthetic/images/train"]
+            if not any(self.dm.val_images.glob("*.jpg")):
+                val_dir = "synthetic/images/val"
+
+        train_yaml = "".join(f"\n  - {d}" for d in train_dirs) if len(train_dirs) > 1 else f" {train_dirs[0]}"
+
         yaml_content = f"""
 path: {dataset_root}
-train: images/train
-val: images/val
+train:{train_yaml}
+val: {val_dir}
 
 names:
 """

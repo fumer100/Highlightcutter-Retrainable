@@ -615,6 +615,11 @@ select {
 .report-table td.num { text-align: right; font-weight: 600; width: 70px; }
 .report-table td.hint { color: var(--text-dim); font-size: 12px; }
 .report-subtitle { font-size: 12px; color: var(--text-dim); margin: 12px 0 4px; }
+.beta-badge { display: inline-block; padding: 1px 6px; margin-left: 4px; border-radius: 8px; background: #b36b00; color: #fff; font-size: 10px; font-weight: 700; letter-spacing: 0.5px; vertical-align: middle; }
+.synthetic-rows { margin-top: 8px; display: flex; flex-direction: column; gap: 6px; max-height: 220px; overflow-y: auto; }
+.synthetic-row { display: flex; align-items: center; gap: 8px; font-size: 13px; }
+.synthetic-row .synthetic-class { flex: 0 0 170px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.synthetic-row .synthetic-count { color: var(--text-dim); font-size: 12px; }
 
 /* ---------------- Log ---------------- */
 

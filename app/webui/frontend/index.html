@@ -176,6 +176,7 @@
       <button id="reexportBtn" class="btn btn-outline hidden" title="Öffnet die Gesprächs-Auswahl des letzten Exports erneut und schreibt die Timeline neu. Transkript, YOLO-Treffer und LLM-Bewertung kommen aus dem Cache - es wird nichts neu analysiert.">✏️ Gesprächs-Auswahl bearbeiten</button>
       <button id="testModelBtn" class="btn btn-outline">🔍 Modell testen</button>
       <button id="trainBtn" class="btn btn-info">🧠 Train Model</button>
+      <button id="syntheticTrainBtn" class="btn btn-info hidden" title="Beta: erzeugt aus deinen Beispiel-PNGs synthetische Trainingsbilder und trainiert damit zusammen mit den echten gelabelten Bildern. Allein mit PNGs ist das Ergebnis schwach, am besten zuerst 30-100 echte Frames labeln.">🧪 Synthetik + Training (Beta)</button>
       <button id="cancelBtn" class="btn btn-danger" disabled>■ Abbrechen</button>
       <button id="reviewBtn" class="btn btn-warning">🧾 Review Queue (0)</button>
       <button id="datasetBtn" class="btn btn-outline" title="Alle Trainings- und Validierungsbilder dieses Spiels ansehen (nur lesen)">🗂 Dataset (0)</button>
@@ -398,6 +399,17 @@
         <button id="loadClassesBtn" class="btn btn-outline">Aus JSON laden...</button>
       </div>
       <small>Diese Namen sind später die Auswahl beim Boxen-Zeichnen in der Review und das, was YOLO erkennt. Eigene Namen frei wählbar (z.B. „kill, headshot, enemy“). Unterstützte JSON-Formate: ["a","b"] / {"classes":[...]} / {"names":{...}} / {"categories":[{"name":...}]}</small>
+    </div>
+
+    <div class="form-row hidden" id="syntheticRow">
+      <label>🧪 Synthetischer Kaltstart <span class="beta-badge">BETA</span> (optional)</label>
+      <small>Pro Klasse ein oder mehrere Beispielbilder (PNG) wählen, z. B. so sieht ein Kill aus. Daraus erzeugt das Tool später
+        Trainingsbilder auf den Hintergründen deiner Videos, die Labels entstehen automatisch.
+        <strong>Allein reicht das nicht:</strong> im Test erreichte ein reines Synthetik-Modell nur ca. 0,3 mAP50.
+        Zusammen mit 30-100 echt gelabelten Frames waren es 0,55-0,71 (nur 100 echte Frames: 0,38).
+        Die PNGs sollten aus Screenshots in <em>Videoauflösung</em> stammen (nicht skaliert), freigestellt mit Transparenz
+        oder als rechteckiger Ausschnitt. Klassen ohne Beispiel werden nur aus echten Bildern gelernt.</small>
+      <div id="syntheticClassRows" class="synthetic-rows"></div>
     </div>
 
     <div class="form-row info-row" id="newGamePathsInfo"></div>

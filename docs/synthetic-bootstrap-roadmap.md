@@ -61,15 +61,37 @@ Empfohlener Workflow für ein neues Spiel:
   könnte Hitmarker und Kill-Banner verbessern.
 - Die Hintergründe enthalten echte, ungelabelte HUD-Elemente (Label-Rauschen, wie bei den Bootstrap-Frames auch).
 
-## 4. Offene Punkte für die Umsetzung im Tool
+## 4. Umsetzung im Tool (Beta)
 
-- **Synthetische Bilder dürfen nicht in `labeled_stats()`** (siehe `app/core/adaptive_thresholds.py`) einfließen, sonst springt
-  ein neues Spiel sofort in die Stufe "Stabil". Sie brauchen eine getrennte Ablage bzw. Markierung.
-- Das Training darf synthetische Bilder nur **zusätzlich** nutzen. Prüfset bleibt das echte Golden Set (bei einem neuen Spiel
-  zunächst das echte Val-Set aus den gelabelten Bildern).
-- UI: im "Spiel hinzufügen"-Dialog pro Klasse PNGs wählen, Button "Synthetik erzeugen + trainieren".
-- Weitere Experimente: HUD-Positionsprior, freigestellte PNGs, mehr Variation (Farbe/Text), weitere Spiele
-  (Battlefield 6, Wardogs), mehrere Seeds.
+Umgesetzt ist der Workflow aus Abschnitt 2 als **Beta**:
+
+1. **Spiel hinzufügen** -> Quelle "Ich habe nur Video(s)" wählen -> Klassen eintragen. Darunter erscheint der Bereich
+   "🧪 Synthetischer Kaltstart (BETA, optional)" mit einer Zeile pro Klasse: **PNGs wählen...** (mehrere Dateien möglich).
+   Klassen ohne PNG werden nur aus echten Bildern gelernt. Nur mit Video-Quelle verfügbar, weil die Hintergründe aus den
+   Videos kommen.
+2. Beim Anlegen werden wie bisher ca. 100 Frames in die Review Queue gelegt **und** ca. 150 Hintergrund-Frames sowie die PNGs
+   unter `datasets/<Spiel>/synthetic/` abgelegt. PNGs werden vor dem Anlegen geprüft (ungültige Dateien verhindern das Anlegen nicht
+   halb, sondern brechen vorher ab).
+3. Echte Frames in der Review Queue labeln (empfohlen: 30-100).
+4. **🧪 Synthetik + Training (Beta)** (Button in den Aktionen, nur sichtbar, wenn PNGs und Hintergründe vorhanden sind):
+   erzeugt ca. 2.000 Bilder (35 % ohne Objekt, 1-3 Objekte pro Bild, Klassen gleichmäßig) und trainiert 30 Epochen
+   zusammen mit den echten gelabelten Bildern (ca. 15-20 Minuten auf einer modernen GPU). Vor dem Start zeigt ein Dialog Zahlen und
+   warnt, wenn erst wenige echte Bilder vorliegen.
+5. Mit **Modell testen** prüfen, dann über **Daten sammeln** echte Frames vorlabeln lassen und korrigieren.
+
+Sicherheitsnetze:
+- Synthetische Bilder liegen getrennt (`synthetic/`) und zählen **nicht** in `labeled_stats()`, die adaptiven Schwellen bleiben
+  unberührt. Das normale **Train Model** trainiert weiterhin nur mit echten Bildern (Verhalten unverändert).
+- Mit Synthetik und echten val-/Golden-Bildern wird wie gewohnt am echten Prüfset bewertet und nur bei Verbesserung übernommen.
+  Gibt es noch keine echten Prüfbilder (reines Synthetik-Modell), wird das Modell übernommen, mit Hinweis im Log, dass keine
+  echte Bewertung möglich war.
+- Die Skalierung der PNGs richtet sich nach der Auflösung der Hintergrund-Frames. PNGs sollten deshalb aus Screenshots in
+  Videoauflösung stammen.
+
+Noch offen:
+- Beispiel-PNGs für ein **bestehendes** Spiel nachträglich hinzufügen/ersetzen (aktuell nur beim Anlegen).
+- HUD-Positionsprior, freigestellte PNGs, mehr Variation (Farbe/Text), weitere Spiele (Battlefield 6, Wardogs), mehrere Seeds.
+- Anzahl der erzeugten Bilder und Epochen einstellbar machen.
 
 ## 5. Code und Reproduktion
 
@@ -77,8 +99,11 @@ Empfohlener Workflow für ein neues Spiel:
 |---|---|
 | PNGs laden / Ausschnitte erzeugen | `app/synthetic/assets.py` |
 | Generator (Einsetzen, Labels, Negativbilder, Variation) | `app/synthetic/generator.py` |
+| Workflow im Tool (PNG-Import, Hintergründe, Datensatz bauen, Status) | `app/synthetic/workflow.py` |
+| Training mit Synthetik (`use_synthetic`) | `app/training/trainer.py` |
+| Server/UI | `app/webui/server.py` (`add_game`, `run_training(synthetic=True)`), `frontend/index.html` + `app.js` |
 | Experiment-Runner | `app/synthetic/feasibility.py` |
-| Tests | `tests/test_synthetic_generator.py` |
+| Tests | `tests/test_synthetic_generator.py`, `tests/test_synthetic_workflow.py` |
 
 Reproduktion (Python 3.14 mit CUDA-PyTorch, wie `Run_Highlight_Cutter.bat`); Ausgabe unter `experiments/` (nicht versioniert):
 

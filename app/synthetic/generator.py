@@ -104,8 +104,10 @@ def compose_image(background: np.ndarray, placements: list[tuple[str, np.ndarray
 
 
 def generate_dataset(assets: dict[str, list[np.ndarray]], background_paths: list, classes: list[str],
-                     out_dir, count: int, cfg: SyntheticConfig | None = None, seed: int = 0) -> dict:
-    """Schreibt `count` Bilder samt Labels. Gibt eine Statistik (Bilder, Objekte pro Klasse) zurueck."""
+                     out_dir, count: int, cfg: SyntheticConfig | None = None, seed: int = 0,
+                     progress_callback=None, cancel_event=None) -> dict:
+    """Schreibt `count` Bilder samt Labels. Gibt eine Statistik (Bilder, Objekte pro Klasse) zurueck.
+    progress_callback(fertig, gesamt) wird regelmaessig aufgerufen; ein gesetztes cancel_event bricht ab."""
     cfg = cfg or SyntheticConfig()
     if not assets:
         raise ValueError("Keine Beispielbilder gefunden.")
@@ -128,6 +130,10 @@ def generate_dataset(assets: dict[str, list[np.ndarray]], background_paths: list
     class_cycle: list[str] = []
 
     for i in range(count):
+        if cancel_event is not None and cancel_event.is_set():
+            raise RuntimeError("Vorgang abgebrochen.")
+        if progress_callback is not None and i % 50 == 0:
+            progress_callback(i, count)
         split = "val" if rng.random() < cfg.val_ratio else "train"
         background = cv2.imdecode(np.fromfile(str(rng.choice(background_paths)), dtype=np.uint8), cv2.IMREAD_COLOR)
         if background is None:
@@ -156,6 +162,8 @@ def generate_dataset(assets: dict[str, list[np.ndarray]], background_paths: list
         encoded.tofile(str(out / "images" / split / f"{stem}.jpg"))
         (out / "labels" / split / f"{stem}.txt").write_text("\n".join(labels), encoding="utf-8")
 
+    if progress_callback is not None:
+        progress_callback(count, count)
     (out / "dataset.yaml").write_text(
         yaml.safe_dump({"path": str(out.resolve()), "train": "images/train", "val": "images/val",
                         "names": dict(enumerate(classes))}, allow_unicode=True, sort_keys=False),
