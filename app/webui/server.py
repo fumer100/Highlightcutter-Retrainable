@@ -49,6 +49,7 @@ from app.core.adaptive_thresholds import resolve_ml_params
 from app.core.fast_scan import collect_events
 from app.export.naming import build_combined_stem, build_timeline_stems, resolve_stems
 from app.export.combine import find_format_mismatch, format_label
+from app.learning.feedback import FeedbackError, feedback_overview, import_edited_timeline
 from app.scoring.transcriber import count_audio_streams
 from app.core.model_tester import test_model_on_video
 from app.dataset.dataset_manager import DatasetManager
@@ -761,6 +762,8 @@ class Core:
             filetypes = [("YOLO-Modell", "*.pt")]
         elif filter_str.startswith("JSON"):
             filetypes = [("JSON", "*.json")]
+        elif filter_str.startswith("FCPXML"):
+            filetypes = [("FCPXML", "*.fcpxml *.xml"), ("Alle Dateien", "*.*")]
         try:
             if multiple:
                 paths = filedialog.askopenfilenames(title=title, filetypes=filetypes, parent=root)
@@ -1457,7 +1460,8 @@ class Core:
 
             if combine and combined_sources:
                 combined = write_combined_fcpxml_timeline(
-                    combined_sources, os.path.join(OUTPUT_DIR, f"{stems[0]}.fcpxml"))
+                    combined_sources, os.path.join(OUTPUT_DIR, f"{stems[0]}.fcpxml"),
+                    cfg=self.cfg, game_name=self.current_game)
                 total_clips = combined["clip_count"]
                 if total_clips:
                     written.append(stems[0])
@@ -1780,6 +1784,21 @@ class Core:
         ).start()
         return {"ok": True}
 
+    def import_feedback(self, path: str, run_id: str | None = None):
+        """Rueckimport einer in Resolve fertig bearbeiteten FCPXML: ordnet sie einem Export-Run zu und
+        speichert den Vergleich (behalten/angepasst/geloescht/ergaenzt) fuer das aktuelle Spiel."""
+        if not self.current_game:
+            return {"ok": False, "error": "Kein Spiel ausgewaehlt."}
+        if not path or not os.path.exists(path):
+            return {"ok": False, "error": "Datei nicht gefunden."}
+        try:
+            report = import_edited_timeline(self.current_game, path, run_id)
+        except FeedbackError as e:
+            return {"ok": False, "error": str(e)}
+        except Exception as e:
+            return {"ok": False, "error": f"Import fehlgeschlagen: {e}"}
+        return {"ok": True, "report": report, "overview": feedback_overview(self.current_game)}
+
     def _fcpxml_worker(self, video_paths, cancel_event, stems=None, event_classes=None, combine=False,
                        force_review=False):
         real_stdout = sys.stdout
@@ -1836,7 +1855,8 @@ class Core:
                 self._push("overallProgress", {"idx": idx + 1, "total": total})
 
             if combine:
-                result = write_combined_fcpxml_timeline(sources, os.path.join(OUTPUT_DIR, f"{stems[0]}.fcpxml"))
+                result = write_combined_fcpxml_timeline(
+                    sources, os.path.join(OUTPUT_DIR, f"{stems[0]}.fcpxml"), cfg=cfg, game_name=self.current_game)
                 total_clips, total_top = result["clip_count"], result["top_marker_count"]
                 if total_clips:
                     written.append(stems[0])
@@ -2159,6 +2179,7 @@ def api_pick_files():
         "video": ("Videos auswählen", "Videos (*.mp4;*.mkv;*.avi;*.mov)|*.mp4;*.mkv;*.avi;*.mov|Alle Dateien (*.*)|*.*", True),
         "model": ("YOLO-Modell auswählen", "YOLO-Modell (*.pt)|*.pt", False),
         "json": ("Klassen-JSON auswählen", "JSON (*.json)|*.json", False),
+        "fcpxml": ("Fertig bearbeitete FCPXML auswählen", "FCPXML (*.fcpxml;*.xml)|*.fcpxml;*.xml", False),
     }
     if kind not in dialogs:
         return jsonify({"ok": False, "error": "Unbekannter Dialog-Typ."})
@@ -2294,6 +2315,19 @@ def api_conversation_audio():
 @app.route("/api/reexport_last", methods=["POST"])
 def api_reexport_last():
     return jsonify(core.reexport_last())
+
+
+@app.route("/api/feedback_import", methods=["POST"])
+def api_feedback_import():
+    data = request.get_json(force=True)
+    return jsonify(core.import_feedback(data.get("path", ""), data.get("runId") or None))
+
+
+@app.route("/api/feedback_overview")
+def api_feedback_overview():
+    if not core.current_game:
+        return jsonify({"ok": False, "error": "Kein Spiel ausgewaehlt."})
+    return jsonify({"ok": True, "overview": feedback_overview(core.current_game)})
 
 
 @app.route("/api/training_overview")

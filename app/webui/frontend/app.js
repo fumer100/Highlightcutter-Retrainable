@@ -377,6 +377,7 @@ function bindEvents() {
     const res = await apiPost("/api/reexport_last");
     if (!res.ok) { setBusy(false); showToast(res.error, "error"); }
   });
+  document.getElementById("feedbackImportBtn").addEventListener("click", importFeedback);
   document.getElementById("convAllBtn").addEventListener("click", () => setConvSelection("all"));
   document.getElementById("convNoneBtn").addEventListener("click", () => setConvSelection("none"));
   document.getElementById("convConfirmBtn").addEventListener("click", () => submitConversationReview(false));
@@ -1912,6 +1913,64 @@ function setBusy(busy) {
   state.busy = busy;
   syncBusyOverlay();
   updateActionButtons();
+}
+
+// ------------------------------------------------------------
+// Feedback-Import (fertige Resolve-Timeline vs. Export)
+// ------------------------------------------------------------
+
+const FEEDBACK_STATUS = {
+  kept: "behalten", adjusted: "angepasst", split: "gesplittet", merged: "verbunden", deleted: "gelöscht",
+};
+
+async function importFeedback() {
+  if (!state.currentGame) { showToast("Bitte zuerst ein Spiel auswählen.", "warn"); return; }
+  const picked = await apiPost("/api/pick_files", { kind: "fcpxml" });
+  if (!picked.ok || !picked.paths.length) return;
+  const res = await apiPost("/api/feedback_import", { path: picked.paths[0] });
+  if (!res.ok) { showToast(res.error, "error"); return; }
+  renderFeedbackReport(res.report, res.overview);
+  const s = res.report.summary;
+  showToast(`Import: ${s.kept} behalten, ${s.adjusted} angepasst, ${s.deleted} gelöscht, ${s.added} ergänzt.`, "success");
+}
+
+function fmtDelta(v) {
+  return v === null || v === undefined ? "-" : `${v > 0 ? "+" : ""}${v.toFixed(2)} s`;
+}
+
+function renderFeedbackReport(report, overview) {
+  const esc = (s) => String(s).replace(/[&<>]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;" }[c]));
+  const s = report.summary;
+  const pct = (v) => (v === null || v === undefined ? "-" : `${Math.round(v * 100)} %`);
+  const rows = [
+    ["Exportierte Clips", s.exported_clips, `Run: ${report.run_timeline_name} (Übereinstimmung ${pct(report.match_score)})`],
+    ["Unverändert behalten", s.kept, pct(s.unchanged_rate)],
+    ["Angepasst (Anfang/Ende verschoben)", s.adjusted, `Ø Anfang ${fmtDelta(s.mean_start_delta)}, Ø Ende ${fmtDelta(s.mean_end_delta)}`],
+    ["Gesplittet (Teile entfernt)", s.split, ""],
+    ["Mit Nachbar verbunden", s.merged, ""],
+    ["Gelöscht", s.deleted, ""],
+    ["Selbst ergänzt", s.added, s.added ? `${s.added_seconds.toFixed(1)} s` : ""],
+  ];
+  document.getElementById("feedbackRunInfo").textContent =
+    `Gespeichert für ${report.game}: ${overview.runs_imported} von ${overview.runs} Exporten haben Feedback ` +
+    `(${overview.clips_with_feedback} Clips).`;
+  document.getElementById("feedbackReportRows").innerHTML = rows.map((r) =>
+    `<tr><td>${esc(r[0])}</td><td class="num">${r[1]}</td><td class="hint">${esc(r[2])}</td></tr>`).join("");
+  document.getElementById("feedbackClipRows").innerHTML =
+    report.clips.map((c) =>
+      `<tr class="fb-${c.status}"><td>${esc(c.label)}</td><td>${FEEDBACK_STATUS[c.status]}</td>` +
+      `<td class="hint">Anfang ${fmtDelta(c.start_delta)}</td><td class="hint">Ende ${fmtDelta(c.end_delta)}</td></tr>`).join("") +
+    report.added.map((a) =>
+      `<tr class="fb-added"><td>${esc(a.video)}</td><td>ergänzt</td>` +
+      `<td class="hint" colspan="2">${a.start.toFixed(1)} s - ${a.end.toFixed(1)} s</td></tr>`).join("");
+  const notes = [];
+  const foreign = report.skipped.foreign + report.skipped.generators;
+  if (foreign) notes.push(`${foreign} fremde Element(e) (Intro, Memes, Musik, Generatoren ...) wurden ignoriert.`);
+  if (report.videos_not_in_edit.length) notes.push(`Nicht in der Timeline: ${report.videos_not_in_edit.join(", ")} (nicht als gelöscht gewertet).`);
+  if (report.skipped.retimed) notes.push(`${report.skipped.retimed} Clip(s) mit Zeitlupe/Retiming wurden ignoriert.`);
+  if (report.skipped.unsupported.length) notes.push(`${report.skipped.unsupported.length} nicht unterstützte Clip(s) ignoriert (Compound/Multicam).`);
+  document.getElementById("feedbackNotes").textContent = notes.join(" ");
+  document.getElementById("feedbackReportPanel").classList.remove("hidden");
 }
 
 // Lade-Kreis + Abdunkelung nur, wenn etwas laeuft UND kein Dialog auf eine Eingabe wartet

@@ -615,6 +615,9 @@ select {
 .report-table td.num { text-align: right; font-weight: 600; width: 70px; }
 .report-table td.hint { color: var(--text-dim); font-size: 12px; }
 .report-subtitle { font-size: 12px; color: var(--text-dim); margin: 12px 0 4px; }
+.feedback-clips td { white-space: nowrap; }
+.feedback-clips tr.fb-deleted td:first-child { text-decoration: line-through; opacity: 0.7; }
+.feedback-clips tr.fb-added td { color: var(--accent, #4caf50); }
 
 /* ---------------- Log ---------------- */
 

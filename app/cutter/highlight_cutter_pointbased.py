@@ -86,6 +86,8 @@ from app.scoring.conversation_segmenter import (
 from app.scoring.worthiness_scorer import score_windows as _llm_score_windows
 from app.export.fcpxml_exporter import build_fcpxml, build_fcpxml_combined
 from app.export.combine import find_format_mismatch, merge_reports
+from app.learning.features import compute_clip_features
+from app.learning.run_record import build_run_record, save_run_record
 print("=" * 40)
 print(f"PyTorch Version: {torch.__version__}")
 print(f"CUDA verfügbar?: {torch.cuda.is_available()}")
@@ -1429,6 +1431,14 @@ def _analyze_segments(video_path: str, cfg: Config, progress_callback=None, canc
 
         intro_metadata = []
 
+        # Merkmale fuers Feedback-Lernen; ein Fehler hier darf den Export nie verhindern
+        try:
+            clip_features = compute_clip_features(
+                all_segments, duration, detections, rms, times, transcript_segments)
+        except Exception as e:
+            print(f"[Feedback] Clip-Merkmale konnten nicht berechnet werden: {e}")
+            clip_features = [{} for _ in all_segments]
+
         for clip_nr, (s, e, origin, pre_s, pre_e, score_info, kinds, conv_info) in enumerate(combined, start=1):
             seg_duration = e - s
 
@@ -1529,6 +1539,9 @@ def _analyze_segments(video_path: str, cfg: Config, progress_callback=None, canc
                     "conversation_titles": conv_info.get("titles", []) if conv_info else [],
 
                     "origin": origin,
+
+                    # Messbare Clip-Merkmale (Grundlage fuers Lernen aus Resolve-Rueckimporten)
+                    "features": clip_features[clip_nr - 1],
                 }
             )
 
@@ -1640,6 +1653,20 @@ def process_video(video_path: str, output_path: str, cfg: Config, progress_callb
     return result
 
 
+def _record_feedback_run(game_name: str | None, output_path: str, sources: list[dict], cfg: Config,
+                         combined: bool) -> None:
+    """Speichert den Run-Snapshot fuers Feedback-Lernen. Ohne Spielnamen oder bei Fehlern wird nur
+    uebersprungen - der Export selbst darf dadurch nie scheitern."""
+    if not game_name:
+        return
+    try:
+        record = build_run_record(game_name, Path(output_path).stem, output_path, sources, cfg, combined=combined)
+        path = save_run_record(record)
+        print(f"[Feedback] Run gespeichert: {path}")
+    except Exception as e:
+        print(f"[Feedback] Run konnte nicht gespeichert werden: {e}")
+
+
 def export_fcpxml_timeline(
     video_path: str,
     output_path: str,
@@ -1699,6 +1726,8 @@ def export_fcpxml_timeline(
 
     print(f"[FCPXML] Timeline gespeichert: {output_path} ({len(clips)} Clips, "
           f"{len(top_indices)} Top-Marker)")
+
+    _record_feedback_run(game_name, output_path, [source], cfg, combined=False)
 
     _write_report_files(output_path, analysis["log_text"], analysis["timeline_rows"],
                          analysis["final_timeline_rows"], analysis["intro_metadata"],
@@ -1778,11 +1807,13 @@ def probe_video_format(video_path: str) -> dict:
             "duration": get_video_duration(video_path)}
 
 
-def write_combined_fcpxml_timeline(sources: list[dict], output_path: str) -> dict:
+def write_combined_fcpxml_timeline(sources: list[dict], output_path: str, cfg: Config | None = None,
+                                   game_name: str | None = None) -> dict:
     """
     Schreibt EINE FCPXML-Timeline aus den Ergebnissen von analyze_fcpxml_source() mehrerer Videos - in der
     Reihenfolge der Liste. Videos ohne Clips werden uebersprungen. Alle Videos muessen dasselbe Format
     (Framerate/Aufloesung) haben (sonst ValueError). Schreibt zusaetzlich die zusammengefuehrten Log-Dateien.
+    Mit game_name wird zusaetzlich der Run-Snapshot fuers Feedback-Lernen gespeichert (cfg = Cutter-Einstellungen).
     Gibt {"clip_count", "top_marker_count", "output_path"} zurueck; ohne Clips wird keine Datei geschrieben.
     """
     used = [s for s in sources if s["clips"]]
@@ -1815,6 +1846,8 @@ def write_combined_fcpxml_timeline(sources: list[dict], output_path: str) -> dic
     top_count = sum(len(s["top_marker_indices"]) for s in used)
     print(f"[FCPXML] Kombi-Timeline gespeichert: {output_path} ({len(used)} Videos, {clip_count} Clips, "
           f"{top_count} Top-Marker)")
+
+    _record_feedback_run(game_name, output_path, used, cfg, combined=True)
 
     merged = merge_reports(used)
     conversation_rows = [
