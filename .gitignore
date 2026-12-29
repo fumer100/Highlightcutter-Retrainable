@@ -13,3 +13,4 @@ _deleted_games/
 *.pyc
 *.txt
 cache/
+experiments/
